@@ -18,6 +18,7 @@ use crate::config::{Config, Keymap};
 use crate::notify::{Notice, to_notice};
 use crate::tui::chat::{ChatState, OpenChat};
 use crate::tui::loading::{LoadingArea, LoadingState};
+use crate::tui::paste::ClipboardContent;
 use crate::tui::player::PlaybackState;
 use crate::tui::popup::{AudioPopup, ImagePopup, PopupKind, VideoPopup};
 use tracing::{debug, error, info, warn};
@@ -120,6 +121,10 @@ pub struct AppState {
     pub chats_loaded: bool,
 
     pub chat_load_generation: u64,
+    /// Bumped for each paste-media clipboard probe. A result whose generation
+    /// no longer matches is stale: the user changed chat, left the Write box,
+    /// or opened a popup while the worker was reading.
+    pub paste_generation: u64,
     /// Bumped every time a provider is disabled. Background fetches capture it
     /// when they spawn and discard their result on arrival if it moved on — a
     /// chat-list snapshot taken before a disable must not repopulate the rows
@@ -242,6 +247,7 @@ impl AppState {
             login_state: None,
             chats_loaded: false,
             chat_load_generation: 0,
+            paste_generation: 0,
             lifecycle_epoch: 0,
             history_refresh_in_flight: false,
             chatlist_sync_in_flight: false,
@@ -853,6 +859,39 @@ impl AppState {
             && self.screen == Screen::Login
         {
             state.login_input.insert_str(&text);
+        }
+    }
+
+    /// Apply the result of a paste-media clipboard probe. A stale result (the
+    /// request generation moved on, the Write box lost focus, a popup opened,
+    /// or the open chat changed) is discarded.
+    pub fn apply_paste_media(&mut self, chat: ChatId, generation: u64, content: ClipboardContent) {
+        if self.paste_generation != generation
+            || self.focus != Focus::Write
+            || self.pop_up.is_some()
+            || self.chat_state.open_chat.as_ref().map(|open| &open.chat.id) != Some(&chat)
+        {
+            return;
+        }
+
+        match content {
+            // Text pastes behave exactly like a bracketed-paste.
+            ClipboardContent::Text(text) => {
+                self.write.insert_str(&text);
+            }
+            ClipboardContent::Media(outgoing) => {
+                // Phase 3 will ask for confirmation before sending; for now the
+                // acquisition path only records what it found.
+                if let OutboundMessage::Media {
+                    kind, file_name, ..
+                } = &outgoing
+                {
+                    debug!(?kind, %file_name, "Acquired clipboard media");
+                }
+            }
+            ClipboardContent::Rejected(reason) => self.create_popup(PopupKind::Info(reason)),
+            ClipboardContent::Failed(reason) => self.create_popup(PopupKind::Error(reason)),
+            ClipboardContent::Empty => {}
         }
     }
 
@@ -2262,6 +2301,57 @@ mod tests {
         state.start_loading(LoadingArea::Chat, chat.contact_name);
         state.cancel_chat_load();
         assert!(state.loading.is_none(), "aborting a chat open releases it");
+    }
+
+    #[tokio::test]
+    async fn paste_media_result_is_ignored_when_stale_or_for_another_chat() {
+        let mut state = app_state().await;
+        let chat = state.chat_state.chats[0].clone();
+        state.chat_state.open_chat = Some(OpenChat {
+            chat: chat.clone(),
+            history: Vec::new(),
+            has_more_history: false,
+        });
+        state.focus = Focus::Write;
+        state.paste_generation = 7;
+
+        // A matching result inserts text.
+        state.apply_paste_media(chat.id.clone(), 7, ClipboardContent::Text("hello".into()));
+        assert_eq!(state.write.lines().join("\n"), "hello");
+
+        // An older request is discarded.
+        state.apply_paste_media(chat.id.clone(), 6, ClipboardContent::Text("stale".into()));
+        assert_eq!(state.write.lines().join("\n"), "hello");
+
+        // A result for a different chat is discarded.
+        state.apply_paste_media(
+            ChatId::Telegram(9999),
+            7,
+            ClipboardContent::Text("wrong chat".into()),
+        );
+        assert_eq!(state.write.lines().join("\n"), "hello");
+
+        // Rejections are informational; real failures are errors.
+        state.apply_paste_media(
+            chat.id.clone(),
+            7,
+            ClipboardContent::Rejected("two files".into()),
+        );
+        assert!(matches!(
+            state.pop_up.as_ref().map(|popup| &popup.popup_type),
+            Some(PopupKind::Info(reason)) if reason == "two files"
+        ));
+
+        state.dismiss_popup();
+        state.apply_paste_media(
+            chat.id.clone(),
+            7,
+            ClipboardContent::Failed("clipboard died".into()),
+        );
+        assert!(matches!(
+            state.pop_up.as_ref().map(|popup| &popup.popup_type),
+            Some(PopupKind::Error(reason)) if reason == "clipboard died"
+        ));
     }
 
     #[tokio::test]

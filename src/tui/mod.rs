@@ -44,6 +44,7 @@ mod chat;
 mod image;
 mod loading;
 mod login;
+mod paste;
 mod player;
 mod popup;
 mod search;
@@ -109,6 +110,14 @@ enum UiEvent {
     /// `AppState::apply_playback_state` (a no-op if no session is active for
     /// that message).
     PlaybackState(PlaybackState),
+    /// Result of a background clipboard probe started by the paste-media key.
+    /// `generation` identifies the request so a result that arrives after the
+    /// user changed chat, left the Write box, or opened a popup is discarded.
+    PasteMedia {
+        chat: ChatId,
+        generation: u64,
+        content: paste::ClipboardContent,
+    },
     Resize,
 }
 
@@ -643,6 +652,11 @@ async fn run_app(
                     UiEvent::PlaybackState(playback) => {
                         app.handle_playback_state(playback);
                     }
+                    UiEvent::PasteMedia {
+                        chat,
+                        generation,
+                        content,
+                    } => app.state.apply_paste_media(chat, generation, content),
                     UiEvent::Resize=>{}
                 }
                 if !app.state.running {
@@ -804,6 +818,35 @@ impl App {
             task.abort();
         }
         self.state.cancel_chat_load();
+    }
+
+    /// Probe the clipboard for the open chat. The read runs off the UI thread
+    /// because X11 selection transfer can block; the answer arrives as
+    /// `UiEvent::PasteMedia` tagged with a generation so a late result cannot
+    /// paste into a chat (or focus) the user has since left.
+    fn request_paste_media(&mut self) {
+        let Some(chat) = self
+            .state
+            .chat_state
+            .open_chat
+            .as_ref()
+            .map(|open| open.chat.id.clone())
+        else {
+            return;
+        };
+
+        let generation = self.state.paste_generation.wrapping_add(1);
+        self.state.paste_generation = generation;
+
+        let tx = self.tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let content = paste::read_clipboard();
+            let _ = tx.send(UiEvent::PasteMedia {
+                chat,
+                generation,
+                content,
+            });
+        });
     }
 
     fn load_more_history(&mut self) {
@@ -1678,6 +1721,8 @@ impl App {
                     self.state.write.input(key);
                 } else if key == km.send {
                     self.state.send_message().await;
+                } else if key == km.paste_media {
+                    self.request_paste_media();
                 } else if key == km.newline || key.code == KeyCode::Enter {
                     // A configured newline key (Shift+Enter by default) inserts a newline.
                     // Any Enter with a modifier (Alt/Ctrl) also inserts a newline, since many

@@ -1,7 +1,6 @@
 # Welcome to Sender!
 
 <!--toc:start-->
-
 - [Welcome to Sender!](#welcome-to-sender)
   - [System requirements](#system-requirements)
     - [Requirements for **audio recording**](#requirements-for-audio-recording)
@@ -31,8 +30,8 @@
   - [Development](#development)
   - [Built with](#built-with)
   - [Demo](#demo)
+  - [Known bugs/TODO list](#known-bugstodo-list)
   - [Inspirations](#inspirations)
-
 <!--toc:end-->
 
 Sender is an TUI app for interacting with Whatsapp AND telegram (maybe more in
@@ -186,6 +185,7 @@ record_voice = "a"
 play_pause = "space"
 seek_back = "<"
 seek_forward = ">"
+paste_media = "ctrl+v"
 
 [providers.telegram]
 enabled = true
@@ -360,6 +360,7 @@ dormant (no connection, no QR). To exercise the offline-recovery path:
 | `/`         | Chat / Chat List | Search for Messages in Chat or Chats in Chat List                                                                                                                       |
 | `g`         | Chat / Chat List | Go to the top of the list                                                                                                                                               |
 | `a`         | Chat / Pop Up    | Press and hold to start audio recording -> release to send. Chat: send audio to chat. Select message: reply to message with audio                                       |
+| `Ctrl+V`    | Write message    | Probe the clipboard for an image or one copied file and offer to send it; plain text pastes normally. Rebind `paste_media` if the terminal intercepts it.               |
 | `Space`     | Pop Up           | Play/pause media playback in Popup                                                                                                                                      |
 | `<`         | Pop Up           | Seek back                                                                                                                                                               |
 | `>`         | Pop Up           | Seek forward                                                                                                                                                            |
@@ -459,6 +460,20 @@ libraries already support but senders has not wired up yet are not listed here.
 <img width="50%"  alt="Playing recorded audio" src="https://github.com/user-attachments/assets/5a07d0c1-db52-4be9-9994-50ad31a0382d" />
 
 </details>
+
+## Known bugs/TODO list
+
+> [!NOTE]
+> Since this app is a TUI integration with WhatsApp/Telegram, to fix a todo,
+> check our code first. Only check upstream (Grammers/whatsapp-rust) if our
+> logic is correct.
+
+- [ ] **WhatsApp** - Phone-created groups are not getting the proper name, the
+      name displayed in Senders is the name of the person who added/invited you.
+      TODO: check wether this is our or upstream issue
+- [ ] **WhatsApp** - Check group message mention/reply logic: iPhone users are
+      reporting false positive notifications (they are getting notified if i
+      reply to other user). This does not seem to affect Android users?
 
 ## Inspirations
 

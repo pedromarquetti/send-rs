@@ -133,6 +133,10 @@ pub struct KeymapConfig {
     pub play_pause: String,
     pub seek_back: String,
     pub seek_forward: String,
+    /// Probe the clipboard for an image or a single copied file while the Write
+    /// box has focus. Text falls back to a normal paste. Rebind this if the
+    /// terminal intercepts `Ctrl+V`.
+    pub paste_media: String,
 }
 
 impl Default for KeymapConfig {
@@ -157,6 +161,7 @@ impl Default for KeymapConfig {
             seek_back: "<".into(),
             seek_forward: ">".into(),
             record_voice: "a".into(),
+            paste_media: "ctrl+v".into(),
         }
     }
 }
@@ -183,6 +188,7 @@ impl KeymapConfig {
             seek_back: parse_key(&self.seek_back)?,
             seek_forward: parse_key(&self.seek_forward)?,
             record_voice: parse_key(&self.record_voice)?,
+            paste_media: parse_key(&self.paste_media)?,
         })
     }
 }
@@ -217,6 +223,9 @@ pub struct Keymap {
     /// Push-to-talk voice-note recording (press starts, release sends; a second
     /// press acts as stop-and-send on terminals without key-release events).
     pub record_voice: KeyEvent,
+    /// Probe the clipboard for an image or a single copied file while the Write
+    /// box has focus, and offer to send it.
+    pub paste_media: KeyEvent,
 }
 
 /// Tests must never read or write a real user's config. Under `#[cfg(test)]`
@@ -414,6 +423,10 @@ mod tests {
             keymap.record_voice,
             KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)
         );
+        assert_eq!(
+            keymap.paste_media,
+            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)
+        );
     }
 
     #[test]
@@ -577,6 +590,7 @@ mod tests {
         assert_eq!(config.keys.seek_back, "<");
         assert_eq!(config.keys.seek_forward, ">");
         assert_eq!(config.keys.record_voice, "a");
+        assert_eq!(config.keys.paste_media, "ctrl+v");
     }
 
     #[test]
