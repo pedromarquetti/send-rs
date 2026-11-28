@@ -29,6 +29,7 @@ use crate::tui::chat::chat_list::ChatList;
 use crate::tui::chat::chat_widget::ChatWidget;
 use crate::tui::image::{ImageWidgetState, VideoWidgetState};
 use crate::tui::loading::{LoadingArea, LoadingWidget};
+use crate::tui::paste::PasteInput;
 // Re-exported so the notifier can key its deduplication on the same message
 // identity the player uses, without reaching into a private module.
 use crate::tui::player::{
@@ -54,7 +55,9 @@ mod status_bar;
 
 enum UiEvent {
     Key(KeyEvent),
-    Paste(String),
+    /// One paste from either source: terminal bracketed paste or the
+    /// paste-media key's clipboard probe. Handled by `AppState::handle_paste`.
+    Paste(PasteInput),
     WindowFocused(bool),
     Shutdown,
     Backend(Provider, BackendEvent),
@@ -110,14 +113,6 @@ enum UiEvent {
     /// `AppState::apply_playback_state` (a no-op if no session is active for
     /// that message).
     PlaybackState(PlaybackState),
-    /// Result of a background clipboard probe started by the paste-media key.
-    /// `generation` identifies the request so a result that arrives after the
-    /// user changed chat, left the Write box, or opened a popup is discarded.
-    PasteMedia {
-        chat: ChatId,
-        generation: u64,
-        content: paste::ClipboardContent,
-    },
     Resize,
 }
 
@@ -503,7 +498,6 @@ async fn run_app(
                 match event {
                     UiEvent::WindowFocused(state) => app.state.set_window_focus(state),
                     UiEvent::Key(key) => app.handle_key(key).await,
-                    UiEvent::Paste(text) => app.state.handle_paste(text),
                     UiEvent::Shutdown => {
                         app.state.running = false;
                         break;
@@ -652,11 +646,7 @@ async fn run_app(
                     UiEvent::PlaybackState(playback) => {
                         app.handle_playback_state(playback);
                     }
-                    UiEvent::PasteMedia {
-                        chat,
-                        generation,
-                        content,
-                    } => app.state.apply_paste_media(chat, generation, content),
+                    UiEvent::Paste(input) => app.state.handle_paste(input),
                     UiEvent::Resize=>{}
                 }
                 if !app.state.running {
@@ -710,7 +700,10 @@ fn spawn_terminal_reader(tx: mpsc::UnboundedSender<UiEvent>, record_key: KeyEven
                     };
                 }
                 Ok(Event::Paste(text)) => {
-                    if tx.send(UiEvent::Paste(text)).is_err() {
+                    if tx
+                        .send(UiEvent::Paste(PasteInput::Terminal(text)))
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -822,8 +815,8 @@ impl App {
 
     /// Probe the clipboard for the open chat. The read runs off the UI thread
     /// because X11 selection transfer can block; the answer arrives as
-    /// `UiEvent::PasteMedia` tagged with a generation so a late result cannot
-    /// paste into a chat (or focus) the user has since left.
+    /// `UiEvent::Paste` tagged with a generation so a late result cannot paste
+    /// into a chat (or focus) the user has since left.
     fn request_paste_media(&mut self) {
         let Some(chat) = self
             .state
@@ -841,11 +834,11 @@ impl App {
         let tx = self.tx.clone();
         tokio::task::spawn_blocking(move || {
             let content = paste::read_clipboard();
-            let _ = tx.send(UiEvent::PasteMedia {
+            let _ = tx.send(UiEvent::Paste(PasteInput::Clipboard {
                 chat,
                 generation,
                 content,
-            });
+            }));
         });
     }
 
@@ -1924,8 +1917,9 @@ impl App {
     async fn handle_question_key(&mut self, key: KeyEvent) {
         let km = self.state.keymap.clone();
         let confirm = key == KeyCode::Char('1').into();
-        let cancel = key == km.dismiss || key == KeyCode::Char('2').into();
-        if !confirm && !cancel {
+        let no = key == KeyCode::Char('2').into();
+        let cancel = key == km.dismiss;
+        if !confirm && !no && !cancel {
             return;
         }
 
@@ -1940,16 +1934,26 @@ impl App {
 
         if !confirm {
             debug!(?action, "confirmation cancelled");
+
+            // Declining a path-text paste puts the text back, exactly as a
+            // normal paste would have. Esc discards it.
+            if no
+                && let ConfirmAction::SendMedia {
+                    fallback_text: Some(text),
+                    ..
+                } = action
+                && self.state.focus == Focus::Write
+            {
+                self.state.write.insert_str(&text);
+            }
             return;
         }
 
         debug!(?action, "confirmation accepted");
         match action {
             ConfirmAction::DeleteMessage(id) => self.state.delete_message(&id).await,
-            ConfirmAction::SendMedia { .. } => {
-                // Phase 4 wires the confirmed-send path. Phase 2 only guarantees
-                // the captured payload survives dismissal intact.
-                debug!("media send confirmed; send path pending");
+            ConfirmAction::SendMedia { chat, outgoing, .. } => {
+                self.state.send_confirmed_media(chat, outgoing).await;
             }
         }
     }
@@ -2385,6 +2389,48 @@ mod tests {
         app
     }
 
+    fn telegram_chat() -> Chat {
+        Chat {
+            id: ChatId::Telegram(101),
+            contact_name: "Alice".into(),
+            last_message_ts: Some(100),
+            status: None,
+            fixed: false,
+            scroll: 0,
+            unread: false,
+            unread_count: 0,
+            verified: false,
+        }
+    }
+
+    /// An app with a real (mock-backed) Telegram chat open and Write focused, so
+    /// confirmed sends have a messenger to reach. The receiver keeps the mock's
+    /// event channel open so its send can broadcast the echo.
+    async fn app_with_open_telegram_chat() -> (App, tokio::sync::broadcast::Receiver<BackendEvent>)
+    {
+        let mut app = test_app().await;
+        let keep_alive = app.state.messengers[0].subscribe();
+        let chat = telegram_chat();
+        app.state.chat_state.chats = vec![chat.clone()];
+        app.state.chat_state.chat_list_state.select(Some(0));
+        app.state.chat_state.open_chat = Some(OpenChat {
+            chat,
+            history: Vec::new(),
+            has_more_history: false,
+        });
+        app.state.focus = Focus::Write;
+        (app, keep_alive)
+    }
+
+    fn pasted_media() -> OutboundMessage {
+        OutboundMessage::Media {
+            kind: MediaKind::Image,
+            data: Arc::from(&b"fake png"[..]),
+            file_name: "clipboard-image.png".into(),
+            caption: None,
+        }
+    }
+
     #[tokio::test]
     async fn question_yes_deletes_and_no_or_esc_cancels() {
         let mut app = app_with_outgoing_messages().await;
@@ -2464,19 +2510,18 @@ mod tests {
 
     #[tokio::test]
     async fn send_media_question_is_not_confused_with_the_selected_message() {
-        let mut app = app_with_outgoing_messages().await;
+        let (mut app, _keep_alive) = app_with_open_telegram_chat().await;
+        app.state.chat_state.open_chat.as_mut().unwrap().history = vec![
+            outgoing_message("local-a", "first"),
+            outgoing_message("local-b", "second"),
+        ];
         app.state.chat_state.message_list_state.select(Some(0));
 
         app.state.create_question(
-            "send clipboard-image.png?",
+            "Do you want to send clipboard-image.png?",
             ConfirmAction::SendMedia {
-                chat: ChatId::Myself,
-                outgoing: OutboundMessage::Media {
-                    kind: MediaKind::Image,
-                    data: Arc::from(&b"fake png"[..]),
-                    file_name: "clipboard-image.png".into(),
-                    caption: None,
-                },
+                chat: ChatId::Telegram(101),
+                outgoing: pasted_media(),
                 fallback_text: None,
             },
         );
@@ -2487,17 +2532,160 @@ mod tests {
         app.handle_popup_key(KeyEvent::from(KeyCode::Char('1')))
             .await;
 
-        // Confirming a send never deletes the selected message.
+        // Confirming a send never deletes the selected message: both originals
+        // survive and the new media message is appended.
         assert!(app.state.pop_up.is_none());
-        assert_eq!(
+        let history = &app.state.chat_state.open_chat.as_ref().unwrap().history;
+        assert_eq!(history.len(), 3);
+        assert!(
+            history
+                .iter()
+                .any(|message| message.message_id == MessageId::from("local-a"))
+        );
+        assert!(
+            history
+                .iter()
+                .any(|message| message.message_id == MessageId::from("local-b"))
+        );
+    }
+
+    #[tokio::test]
+    async fn confirming_pasted_media_sends_it_and_keeps_the_write_draft() {
+        let (mut app, _keep_alive) = app_with_open_telegram_chat().await;
+        app.state.write.insert_str("unrelated draft");
+
+        app.state.create_question(
+            "Do you want to send clipboard-image.png?",
+            ConfirmAction::SendMedia {
+                chat: ChatId::Telegram(101),
+                outgoing: pasted_media(),
+                fallback_text: None,
+            },
+        );
+
+        app.handle_popup_key(KeyEvent::from(KeyCode::Char('1')))
+            .await;
+
+        assert!(
+            app.state.pop_up.is_none(),
+            "unexpected popup: {:?}",
+            app.state.pop_up.as_ref().map(|popup| &popup.popup_type)
+        );
+        assert_eq!(app.state.write.lines().join("\n"), "unrelated draft");
+
+        let history = &app.state.chat_state.open_chat.as_ref().unwrap().history;
+        assert_eq!(history.len(), 1);
+        let sent = &history[0];
+        assert!(sent.from_me);
+        let media = sent.media.as_ref().expect("media echo");
+        assert_eq!(media.kind, MediaKind::Image);
+        assert_eq!(media.file_name.as_deref(), Some("clipboard-image.png"));
+        assert_eq!(media.caption, None);
+    }
+
+    #[tokio::test]
+    async fn declining_a_path_text_paste_restores_it_and_esc_discards_it() {
+        let (mut app, _keep_alive) = app_with_open_telegram_chat().await;
+        app.state.write.insert_str("draft ");
+
+        let path_question = || ConfirmAction::SendMedia {
+            chat: ChatId::Telegram(101),
+            outgoing: pasted_media(),
+            fallback_text: Some("/tmp/photo.png".into()),
+        };
+
+        // No puts the original text back and never sends.
+        app.state.create_question("send?", path_question());
+        app.handle_popup_key(KeyEvent::from(KeyCode::Char('2')))
+            .await;
+        assert!(app.state.pop_up.is_none());
+        assert_eq!(app.state.write.lines().join("\n"), "draft /tmp/photo.png");
+        assert!(
             app.state
                 .chat_state
                 .open_chat
                 .as_ref()
                 .unwrap()
                 .history
-                .len(),
-            2
+                .is_empty()
+        );
+
+        // Esc discards without inserting and never sends.
+        app.state.create_question("send?", path_question());
+        app.handle_popup_key(KeyEvent::from(KeyCode::Esc)).await;
+        assert!(app.state.pop_up.is_none());
+        assert_eq!(app.state.write.lines().join("\n"), "draft /tmp/photo.png");
+        assert!(
+            app.state
+                .chat_state
+                .open_chat
+                .as_ref()
+                .unwrap()
+                .history
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn declining_clipboard_media_does_not_insert_or_send() {
+        let (mut app, _keep_alive) = app_with_open_telegram_chat().await;
+        app.state.write.insert_str("draft");
+
+        app.state.create_question(
+            "Do you want to send clipboard-image.png?",
+            ConfirmAction::SendMedia {
+                chat: ChatId::Telegram(101),
+                outgoing: pasted_media(),
+                fallback_text: None,
+            },
+        );
+        app.handle_popup_key(KeyEvent::from(KeyCode::Char('2')))
+            .await;
+
+        assert!(app.state.pop_up.is_none());
+        assert_eq!(app.state.write.lines().join("\n"), "draft");
+        assert!(
+            app.state
+                .chat_state
+                .open_chat
+                .as_ref()
+                .unwrap()
+                .history
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn confirming_media_for_a_chat_that_is_no_longer_open_aborts() {
+        let (mut app, _keep_alive) = app_with_open_telegram_chat().await;
+
+        app.state.create_question(
+            "Do you want to send clipboard-image.png?",
+            ConfirmAction::SendMedia {
+                chat: ChatId::Telegram(101),
+                outgoing: pasted_media(),
+                fallback_text: None,
+            },
+        );
+
+        // The chat changed while the question was on screen.
+        app.state.chat_state.open_chat.as_mut().unwrap().chat.id = ChatId::Telegram(202);
+
+        app.handle_popup_key(KeyEvent::from(KeyCode::Char('1')))
+            .await;
+
+        assert!(matches!(
+            app.state.pop_up.as_ref().map(|popup| &popup.popup_type),
+            Some(PopupKind::Error(_))
+        ));
+        assert!(
+            app.state
+                .chat_state
+                .open_chat
+                .as_ref()
+                .unwrap()
+                .history
+                .is_empty()
         );
     }
 

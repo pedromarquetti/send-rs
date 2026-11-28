@@ -18,7 +18,7 @@ use crate::config::{Config, Keymap};
 use crate::notify::{Notice, to_notice};
 use crate::tui::chat::{ChatState, OpenChat};
 use crate::tui::loading::{LoadingArea, LoadingState};
-use crate::tui::paste::ClipboardContent;
+use crate::tui::paste::{self, ClipboardContent, PasteInput};
 use crate::tui::player::PlaybackState;
 use crate::tui::popup::{AudioPopup, ConfirmAction, ImagePopup, PopupKind, VideoPopup};
 use tracing::{debug, error, info, warn};
@@ -885,48 +885,97 @@ impl AppState {
         }
     }
 
-    /// Inserts pasted text into the write box if it has focus.
-    pub fn handle_paste(&mut self, text: String) {
+    /// The question shown before sending pasted media. The file name is the
+    /// only part of the payload the user needs to recognise it.
+    fn send_media_question(outgoing: &OutboundMessage) -> String {
+        match outgoing {
+            OutboundMessage::Media { file_name, .. } => {
+                format!("Do you want to send {file_name}?")
+            }
+            OutboundMessage::Text { .. } => String::from("Do you want to send this message?"),
+        }
+    }
+
+    /// Single entry point for every paste, whether it came from the terminal's
+    /// bracketed-paste event or the paste-media key's clipboard probe. Both
+    /// paths share the same text/path logic, so a path paste behaves the same
+    /// regardless of how the terminal delivered it.
+    pub fn handle_paste(&mut self, input: PasteInput) {
+        match input {
+            PasteInput::Terminal(text) => self.paste_text(text),
+            PasteInput::Clipboard {
+                chat,
+                generation,
+                content,
+            } => {
+                // A stale result (the request generation moved on, the Write box
+                // lost focus, a popup opened, or the open chat changed) is
+                // discarded before it can touch the UI.
+                if self.paste_generation != generation
+                    || self.focus != Focus::Write
+                    || self.pop_up.is_some()
+                    || self.chat_state.open_chat.as_ref().map(|open| &open.chat.id) != Some(&chat)
+                {
+                    return;
+                }
+
+                match content {
+                    ClipboardContent::Text(text) => self.paste_text(text),
+                    ClipboardContent::Media(outgoing) => {
+                        // The binary never touches the Write box: ask first, and
+                        // only send from the captured chat/outgoing pair.
+                        let prompt = Self::send_media_question(&outgoing);
+                        self.create_question(
+                            prompt,
+                            ConfirmAction::SendMedia {
+                                chat,
+                                outgoing,
+                                fallback_text: None,
+                            },
+                        );
+                    }
+                    ClipboardContent::Rejected(reason) => {
+                        self.create_popup(PopupKind::Info(reason))
+                    }
+                    ClipboardContent::Failed(reason) => self.create_popup(PopupKind::Error(reason)),
+                    ClipboardContent::Empty => {}
+                }
+            }
+        }
+    }
+
+    /// Insert pasted text into the Write box (or login input). A paste whose
+    /// entire text is one existing regular file path is offered as media
+    /// instead: No restores the text, Esc drops it.
+    fn paste_text(&mut self, text: String) {
+        let trimmed = text.trim();
         if self.focus == Focus::Write {
-            self.write.insert_str(&text);
+            if self.screen == Screen::Main
+                && let Some(chat) = self
+                    .chat_state
+                    .open_chat
+                    .as_ref()
+                    .map(|open| open.chat.id.clone())
+                && let Some(outgoing) = paste::path_paste_media(&trimmed)
+            {
+                let prompt = Self::send_media_question(&outgoing);
+                self.create_question(
+                    prompt,
+                    ConfirmAction::SendMedia {
+                        chat,
+                        outgoing,
+                        fallback_text: Some(trimmed.to_string()),
+                    },
+                );
+                return;
+            }
+
+            self.write.insert_str(&trimmed);
         }
         if let Some(state) = self.login_state.as_mut()
             && self.screen == Screen::Login
         {
             state.login_input.insert_str(&text);
-        }
-    }
-
-    /// Apply the result of a paste-media clipboard probe. A stale result (the
-    /// request generation moved on, the Write box lost focus, a popup opened,
-    /// or the open chat changed) is discarded.
-    pub fn apply_paste_media(&mut self, chat: ChatId, generation: u64, content: ClipboardContent) {
-        if self.paste_generation != generation
-            || self.focus != Focus::Write
-            || self.pop_up.is_some()
-            || self.chat_state.open_chat.as_ref().map(|open| &open.chat.id) != Some(&chat)
-        {
-            return;
-        }
-
-        match content {
-            // Text pastes behave exactly like a bracketed-paste.
-            ClipboardContent::Text(text) => {
-                self.write.insert_str(&text);
-            }
-            ClipboardContent::Media(outgoing) => {
-                // Phase 3 will ask for confirmation before sending; for now the
-                // acquisition path only records what it found.
-                if let OutboundMessage::Media {
-                    kind, file_name, ..
-                } = &outgoing
-                {
-                    debug!(?kind, %file_name, "Acquired clipboard media");
-                }
-            }
-            ClipboardContent::Rejected(reason) => self.create_popup(PopupKind::Info(reason)),
-            ClipboardContent::Failed(reason) => self.create_popup(PopupKind::Error(reason)),
-            ClipboardContent::Empty => {}
         }
     }
 
@@ -975,6 +1024,29 @@ impl AppState {
             self.write.clear();
             self.chat_state.drafts.remove(&chat.id);
         }
+    }
+
+    /// Send media the user confirmed pasting. The chat is captured with the
+    /// paste; if it is no longer the open chat, abort instead of sending to a
+    /// different conversation. The Write box and its draft are left untouched:
+    /// they may hold an unrelated message.
+    pub async fn send_confirmed_media(&mut self, chat: ChatId, outgoing: OutboundMessage) {
+        let still_open = self
+            .chat_state
+            .open_chat
+            .as_ref()
+            .is_some_and(|open| open.chat.id == chat);
+
+        if !still_open {
+            self.create_popup(PopupKind::Error(format!(
+                "{} is no longer the open chat; pasted media was not sent",
+                chat.platform()
+            )));
+            return;
+        }
+
+        let reply_to = self.chat_state.pending_reply.take().map(|i| i.message_id);
+        self.send_outbound(&chat, outgoing, reply_to).await;
     }
 
     /// Send `outgoing` to `chat_id` quoting `reply_to`, echoing the confirmed
@@ -2351,38 +2423,46 @@ mod tests {
         state.paste_generation = 7;
 
         // A matching result inserts text.
-        state.apply_paste_media(chat.id.clone(), 7, ClipboardContent::Text("hello".into()));
+        state.handle_paste(clipboard_paste(
+            &chat.id,
+            7,
+            ClipboardContent::Text("hello".into()),
+        ));
         assert_eq!(state.write.lines().join("\n"), "hello");
 
         // An older request is discarded.
-        state.apply_paste_media(chat.id.clone(), 6, ClipboardContent::Text("stale".into()));
+        state.handle_paste(clipboard_paste(
+            &chat.id,
+            6,
+            ClipboardContent::Text("stale".into()),
+        ));
         assert_eq!(state.write.lines().join("\n"), "hello");
 
         // A result for a different chat is discarded.
-        state.apply_paste_media(
-            ChatId::Telegram(9999),
+        state.handle_paste(clipboard_paste(
+            &ChatId::Telegram(9999),
             7,
             ClipboardContent::Text("wrong chat".into()),
-        );
+        ));
         assert_eq!(state.write.lines().join("\n"), "hello");
 
         // Rejections are informational; real failures are errors.
-        state.apply_paste_media(
-            chat.id.clone(),
+        state.handle_paste(clipboard_paste(
+            &chat.id,
             7,
             ClipboardContent::Rejected("two files".into()),
-        );
+        ));
         assert!(matches!(
             state.pop_up.as_ref().map(|popup| &popup.popup_type),
             Some(PopupKind::Info(reason)) if reason == "two files"
         ));
 
         state.dismiss_popup();
-        state.apply_paste_media(
-            chat.id.clone(),
+        state.handle_paste(clipboard_paste(
+            &chat.id,
             7,
             ClipboardContent::Failed("clipboard died".into()),
-        );
+        ));
         assert!(matches!(
             state.pop_up.as_ref().map(|popup| &popup.popup_type),
             Some(PopupKind::Error(reason)) if reason == "clipboard died"
@@ -2449,6 +2529,227 @@ mod tests {
         assert!(matches!(
             state.pop_up.as_ref().map(|popup| &popup.popup_type),
             Some(PopupKind::Info(_))
+        ));
+    }
+
+    fn clipboard_png() -> OutboundMessage {
+        OutboundMessage::Media {
+            kind: MediaKind::Image,
+            data: Arc::from(&b"fake png"[..]),
+            file_name: "clipboard-image.png".into(),
+            caption: None,
+        }
+    }
+
+    fn terminal_paste(text: &str) -> PasteInput {
+        PasteInput::Terminal(text.to_string())
+    }
+
+    fn clipboard_paste(chat: &ChatId, generation: u64, content: ClipboardContent) -> PasteInput {
+        PasteInput::Clipboard {
+            chat: chat.clone(),
+            generation,
+            content,
+        }
+    }
+
+    /// A state with an open chat and the Write box focused, ready for a paste.
+    async fn state_with_open_chat() -> (AppState, Chat) {
+        let mut state = app_state().await;
+        let chat = state.chat_state.chats[0].clone();
+        state.chat_state.open_chat = Some(OpenChat {
+            chat: chat.clone(),
+            history: Vec::new(),
+            has_more_history: false,
+        });
+        state.focus = Focus::Write;
+        (state, chat)
+    }
+
+    #[tokio::test]
+    async fn clipboard_media_opens_a_question_without_touching_the_write_box() {
+        let (mut state, chat) = state_with_open_chat().await;
+        state.write.insert_str("unrelated draft");
+        state.paste_generation = 3;
+
+        state.handle_paste(clipboard_paste(
+            &chat.id,
+            3,
+            ClipboardContent::Media(clipboard_png()),
+        ));
+
+        match state.pop_up.as_ref().map(|popup| &popup.popup_type) {
+            Some(PopupKind::Question {
+                prompt,
+                action:
+                    ConfirmAction::SendMedia {
+                        chat: captured,
+                        outgoing,
+                        fallback_text,
+                    },
+            }) => {
+                assert_eq!(prompt, "Do you want to send clipboard-image.png?");
+                assert_eq!(captured, &chat.id);
+                assert!(
+                    fallback_text.is_none(),
+                    "clipboard media has no text to restore"
+                );
+                assert!(matches!(
+                    outgoing,
+                    OutboundMessage::Media { file_name, caption: None, .. }
+                        if file_name == "clipboard-image.png"
+                ));
+            }
+            _ => panic!("expected a send-media question"),
+        }
+
+        assert_eq!(state.write.lines().join("\n"), "unrelated draft");
+        assert_eq!(state.focus, Focus::Popup);
+    }
+
+    #[tokio::test]
+    async fn a_pasted_file_path_opens_a_question_named_after_the_file() {
+        let (mut state, _chat) = state_with_open_chat().await;
+        let mut file = tempfile::Builder::new()
+            .suffix(".png")
+            .tempfile()
+            .expect("temp file");
+        std::io::Write::write_all(&mut file, b"fake png bytes").expect("write");
+
+        state.handle_paste(terminal_paste(&file.path().to_string_lossy()));
+
+        let prompt = match state.pop_up.as_ref().map(|popup| &popup.popup_type) {
+            Some(PopupKind::Question { prompt, .. }) => prompt,
+            _ => panic!("expected a send-media question"),
+        };
+        let file_name = file.path().file_name().unwrap().to_str().unwrap();
+        assert_eq!(prompt, &format!("Do you want to send {file_name}?"));
+        assert_eq!(state.write.lines().join("\n"), "");
+    }
+
+    #[tokio::test]
+    async fn a_clipboard_file_opens_a_question_named_after_the_file() {
+        let (mut state, chat) = state_with_open_chat().await;
+        let mut file = tempfile::Builder::new()
+            .suffix(".pdf")
+            .tempfile()
+            .expect("temp file");
+        std::io::Write::write_all(&mut file, b"fake pdf bytes").expect("write");
+        let outgoing = paste::path_paste_media(file.path().to_str().unwrap()).expect("file media");
+        state.paste_generation = 2;
+
+        state.handle_paste(clipboard_paste(
+            &chat.id,
+            2,
+            ClipboardContent::Media(outgoing),
+        ));
+
+        let prompt = match state.pop_up.as_ref().map(|popup| &popup.popup_type) {
+            Some(PopupKind::Question { prompt, .. }) => prompt,
+            _ => panic!("expected a send-media question"),
+        };
+        let file_name = file.path().file_name().unwrap().to_str().unwrap();
+        assert_eq!(prompt, &format!("Do you want to send {file_name}?"));
+        assert_eq!(state.write.lines().join("\n"), "");
+    }
+
+    #[tokio::test]
+    async fn normal_text_pastes_are_unchanged() {
+        let (mut state, chat) = state_with_open_chat().await;
+        state.paste_generation = 4;
+
+        state.handle_paste(terminal_paste("hello "));
+        state.handle_paste(clipboard_paste(
+            &chat.id,
+            4,
+            ClipboardContent::Text("world".into()),
+        ));
+
+        assert_eq!(state.write.lines().join("\n"), "hello world");
+        assert!(state.pop_up.is_none());
+    }
+
+    #[tokio::test]
+    async fn pastes_outside_the_write_box_are_ignored() {
+        let (mut state, chat) = state_with_open_chat().await;
+        state.paste_generation = 5;
+        state.focus = Focus::Chat;
+
+        state.handle_paste(terminal_paste("/tmp/whatever.png"));
+        state.handle_paste(clipboard_paste(
+            &chat.id,
+            5,
+            ClipboardContent::Media(clipboard_png()),
+        ));
+
+        assert_eq!(state.write.lines().join("\n"), "");
+        assert!(state.pop_up.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_missing_path_is_pasted_as_text_not_media() {
+        let (mut state, _chat) = state_with_open_chat().await;
+        let text = "/definitely/not/a/real/file.png";
+
+        state.handle_paste(terminal_paste(text));
+
+        assert_eq!(state.write.lines().join("\n"), text);
+        assert!(state.pop_up.is_none());
+    }
+
+    #[tokio::test]
+    async fn stale_or_retargeted_media_results_cannot_open_a_question() {
+        let (mut state, chat) = state_with_open_chat().await;
+        state.paste_generation = 9;
+
+        // Older generation.
+        state.handle_paste(clipboard_paste(
+            &chat.id,
+            8,
+            ClipboardContent::Media(clipboard_png()),
+        ));
+        assert!(state.pop_up.is_none());
+
+        // The chat changed after the probe was requested.
+        state.chat_state.open_chat.as_mut().unwrap().chat.id = ChatId::Telegram(9999);
+        state.handle_paste(clipboard_paste(
+            &chat.id,
+            9,
+            ClipboardContent::Media(clipboard_png()),
+        ));
+        assert!(state.pop_up.is_none());
+        assert_eq!(state.write.lines().join("\n"), "");
+    }
+
+    #[tokio::test]
+    async fn an_open_question_blocks_another_paste() {
+        let (mut state, chat) = state_with_open_chat().await;
+        state.paste_generation = 6;
+        let mut file = tempfile::Builder::new()
+            .suffix(".png")
+            .tempfile()
+            .expect("temp file");
+        std::io::Write::write_all(&mut file, b"fake png bytes").expect("write");
+
+        state.handle_paste(terminal_paste(&file.path().to_string_lossy()));
+        let first_prompt = match state.pop_up.as_ref().map(|popup| &popup.popup_type) {
+            Some(PopupKind::Question { prompt, .. }) => prompt.clone(),
+            _ => panic!("expected a send-media question"),
+        };
+
+        // A text paste and a clipboard result both arrive while the question is
+        // modal; neither may change the Write box or replace the question.
+        state.handle_paste(terminal_paste("second paste"));
+        state.handle_paste(clipboard_paste(
+            &chat.id,
+            6,
+            ClipboardContent::Media(clipboard_png()),
+        ));
+
+        assert_eq!(state.write.lines().join("\n"), "");
+        assert!(matches!(
+            state.pop_up.as_ref().map(|popup| &popup.popup_type),
+            Some(PopupKind::Question { prompt, .. }) if *prompt == first_prompt
         ));
     }
 
@@ -3526,7 +3827,7 @@ mod tests {
             .unwrap()
             .block_on(app_state());
         state.focus = Focus::Write;
-        state.handle_paste("line one\nline two".into());
+        state.handle_paste(terminal_paste("line one\nline two"));
         assert_eq!(
             state.write.lines().to_vec(),
             vec!["line one".to_string(), "line two".to_string()]
@@ -3541,7 +3842,7 @@ mod tests {
             .unwrap()
             .block_on(app_state());
         state.focus = Focus::Chat;
-        state.handle_paste("line one\nline two".into());
+        state.handle_paste(terminal_paste("line one\nline two"));
         assert_eq!(state.write.lines().to_vec(), vec![String::new()]);
     }
 

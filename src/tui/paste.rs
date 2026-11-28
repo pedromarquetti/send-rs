@@ -4,10 +4,26 @@
 //! clipboard owner), so callers must run it inside `spawn_blocking`. The rest
 //! of the module is pure and unit-tested without touching a real clipboard.
 
+use crate::backend::{ChatId, MediaKind, OutboundMessage};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tracing::debug;
 
-use crate::backend::{MediaKind, OutboundMessage};
+/// One paste request, whatever produced it: the terminal's bracketed-paste
+/// event or the explicit paste-media key's background clipboard probe.
+pub(crate) enum PasteInput {
+    /// Text delivered by the terminal. It is produced and applied on the UI
+    /// thread, so it carries no staleness tag.
+    Terminal(String),
+    /// Result of a clipboard probe. `generation` and `chat` let the handler
+    /// discard a result that arrives after the user changed chat, left the
+    /// Write box, or opened a popup.
+    Clipboard {
+        chat: ChatId,
+        generation: u64,
+        content: ClipboardContent,
+    },
+}
 
 /// What one clipboard probe found.
 pub(crate) enum ClipboardContent {
@@ -71,9 +87,29 @@ pub(crate) fn read_clipboard() -> ClipboardContent {
     }
 }
 
+/// If `text` is exactly one existing regular file path (surrounding whitespace
+/// ignored), build its outbound media. Multi-line text and paths that do not
+/// resolve to a regular file are not media.
+pub(crate) fn path_paste_media(text: &str) -> Option<OutboundMessage> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+        return None;
+    }
+
+    match classify_file_list(vec![PathBuf::from(trimmed)]) {
+        ClipboardContent::Media(outgoing) => Some(outgoing),
+        _ => None,
+    }
+}
+
 /// Turn a copied file list into outbound media. Multiple entries or a
 /// non-regular file are rejected instead of silently picking one.
 fn classify_file_list(paths: Vec<PathBuf>) -> ClipboardContent {
+    // Clipboard file lists can carry trailing CR/LF (a `text/uri-list` paste,
+    // for example). Trim before touching the filesystem, exactly like the
+    // terminal path-text path does. Non-UTF-8 paths are used unchanged.
+    let paths: Vec<PathBuf> = paths.into_iter().map(trimmed_path).collect();
+
     if paths.len() != 1 {
         return ClipboardContent::Rejected(format!(
             "Clipboard has {} files; paste exactly one.",
@@ -82,6 +118,8 @@ fn classify_file_list(paths: Vec<PathBuf>) -> ClipboardContent {
     }
 
     let path = &paths[0];
+    debug!("Reading {}", path.display());
+
     match std::fs::metadata(path) {
         Ok(metadata) if metadata.is_file() => {}
         Ok(_) => {
@@ -91,6 +129,7 @@ fn classify_file_list(paths: Vec<PathBuf>) -> ClipboardContent {
             ));
         }
         Err(error) => {
+            debug!("Cannot read {}: {}", path.display(), error);
             return ClipboardContent::Failed(format!("Cannot read {}: {error}", path.display()));
         }
     }
@@ -108,6 +147,15 @@ fn classify_file_list(paths: Vec<PathBuf>) -> ClipboardContent {
         file_name: file_name_or_default(path),
         caption: None,
     })
+}
+
+/// Trim CR/LF and other surrounding whitespace from a clipboard file-list
+/// entry. Non-UTF-8 paths cannot be trimmed safely and are used unchanged.
+fn trimmed_path(path: PathBuf) -> PathBuf {
+    match path.to_str() {
+        Some(text) => PathBuf::from(text.trim()),
+        None => path,
+    }
 }
 
 /// Only the three formats both providers can send as a photo; everything else
@@ -283,5 +331,68 @@ mod tests {
             }
             _ => panic!("expected media"),
         }
+    }
+
+    #[test]
+    fn a_file_list_path_with_trailing_crlf_is_trimmed() {
+        let mut file = tempfile::Builder::new()
+            .suffix(".txt")
+            .tempfile()
+            .expect("temp file");
+        std::io::Write::write_all(&mut file, b"hello").expect("write");
+
+        // This is the shape that used to fail: the clipboard entry carried the
+        // line ending, so `metadata` looked for a file name ending in CR/LF.
+        let padded = PathBuf::from(format!("  {}\r\n", file.path().display()));
+        let content = classify_file_list(vec![padded]);
+
+        match content {
+            ClipboardContent::Media(OutboundMessage::Media { file_name, .. }) => {
+                assert!(file_name.ends_with(".txt"), "got {file_name}");
+            }
+            _ => panic!("expected the trimmed path to resolve to media"),
+        }
+    }
+
+    #[test]
+    fn a_path_text_paste_is_media_only_for_one_existing_file() {
+        let mut file = tempfile::Builder::new()
+            .suffix(".png")
+            .tempfile()
+            .expect("temp file");
+        std::io::Write::write_all(&mut file, b"fake png bytes").expect("write");
+        let path = file.path().to_str().expect("utf-8 path");
+
+        // Surrounding whitespace (including CRLF) is ignored; the file is read
+        // and classified.
+        let padded = format!("  {path}\r\n");
+        match path_paste_media(&padded) {
+            Some(OutboundMessage::Media {
+                kind,
+                data,
+                file_name,
+                caption,
+            }) => {
+                assert_eq!(kind, MediaKind::Image);
+                assert_eq!(&*data, b"fake png bytes");
+                assert!(file_name.ends_with(".png"), "got {file_name}");
+                assert_eq!(caption, None);
+            }
+            _ => panic!("expected the path to be treated as media"),
+        }
+    }
+
+    #[test]
+    fn multi_line_missing_and_directory_paths_are_not_media() {
+        let dir = tempfile::tempdir().expect("temp dir");
+
+        assert!(path_paste_media("").is_none());
+        assert!(path_paste_media("   ").is_none());
+        assert!(path_paste_media("/definitely/not/a/real/file.png").is_none());
+        assert!(path_paste_media(dir.path().to_str().unwrap()).is_none());
+
+        let first = tempfile::NamedTempFile::new().expect("temp file");
+        let two_lines = format!("{}\n{}", first.path().display(), first.path().display());
+        assert!(path_paste_media(&two_lines).is_none());
     }
 }
