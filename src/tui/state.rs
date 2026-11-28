@@ -20,7 +20,7 @@ use crate::tui::chat::{ChatState, OpenChat};
 use crate::tui::loading::{LoadingArea, LoadingState};
 use crate::tui::paste::ClipboardContent;
 use crate::tui::player::PlaybackState;
-use crate::tui::popup::{AudioPopup, ImagePopup, PopupKind, VideoPopup};
+use crate::tui::popup::{AudioPopup, ConfirmAction, ImagePopup, PopupKind, VideoPopup};
 use tracing::{debug, error, info, warn};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -526,6 +526,16 @@ impl AppState {
     }
 
     pub fn create_popup(&mut self, popup_type: PopupKind) {
+        // A question owns a captured action. Replacing it with any other popup
+        // discards that action; it must never fire from a stale prompt.
+        if self
+            .pop_up
+            .as_ref()
+            .is_some_and(|popup| matches!(&popup.popup_type, PopupKind::Question { .. }))
+        {
+            debug!("popup replaced; discarding the pending confirmation action");
+        }
+
         self.pop_up = Some(PopupState {
             popup_type,
             prev_focus: self.focus,
@@ -533,6 +543,31 @@ impl AppState {
             focused: self.focused,
         });
         self.focus = Focus::Popup;
+    }
+
+    /// Open a confirmation question carrying the action it will run on Yes.
+    /// The action is captured now, not derived from the selection when the
+    /// prompt is answered.
+    pub fn create_question(&mut self, prompt: impl Into<String>, action: ConfirmAction) {
+        self.create_popup(PopupKind::Question {
+            prompt: prompt.into(),
+            action,
+        });
+    }
+
+    /// Remove the action from an open question without dismissing the popup,
+    /// so the caller can restore focus before executing it. Returns `None` when
+    /// no question is open.
+    pub fn take_confirm_action(&mut self) -> Option<ConfirmAction> {
+        let popup = self.pop_up.as_mut()?;
+        let placeholder = PopupKind::Info(String::new());
+        match std::mem::replace(&mut popup.popup_type, placeholder) {
+            PopupKind::Question { action, .. } => Some(action),
+            other => {
+                popup.popup_type = other;
+                None
+            }
+        }
     }
 
     pub fn dismiss_popup(&mut self) {
@@ -2351,6 +2386,69 @@ mod tests {
         assert!(matches!(
             state.pop_up.as_ref().map(|popup| &popup.popup_type),
             Some(PopupKind::Error(reason)) if reason == "clipboard died"
+        ));
+    }
+
+    #[tokio::test]
+    async fn take_confirm_action_returns_the_captured_payload() {
+        let mut state = app_state().await;
+
+        state.create_question(
+            "delete?",
+            ConfirmAction::DeleteMessage(MessageId::from("local-a")),
+        );
+        let action = state.take_confirm_action();
+        assert!(matches!(
+            action,
+            Some(ConfirmAction::DeleteMessage(id)) if id == MessageId::from("local-a")
+        ));
+        // The popup stays in place so the caller can dismiss (restore focus).
+        assert!(state.pop_up.is_some());
+        assert!(
+            state.take_confirm_action().is_none(),
+            "the action is consumed exactly once"
+        );
+
+        state.create_question(
+            "send?",
+            ConfirmAction::SendMedia {
+                chat: ChatId::Myself,
+                outgoing: OutboundMessage::Media {
+                    kind: MediaKind::Image,
+                    data: Arc::from(&b"fake png"[..]),
+                    file_name: "clipboard-image.png".into(),
+                    caption: None,
+                },
+                fallback_text: Some("/tmp/photo.png".into()),
+            },
+        );
+        match state.take_confirm_action() {
+            Some(ConfirmAction::SendMedia {
+                chat,
+                fallback_text,
+                ..
+            }) => {
+                assert_eq!(chat, ChatId::Myself);
+                assert_eq!(fallback_text.as_deref(), Some("/tmp/photo.png"));
+            }
+            _ => panic!("expected the captured SendMedia action"),
+        }
+    }
+
+    #[tokio::test]
+    async fn replacing_a_question_discards_its_action() {
+        let mut state = app_state().await;
+
+        state.create_question(
+            "delete?",
+            ConfirmAction::DeleteMessage(MessageId::from("local-a")),
+        );
+        state.create_popup(PopupKind::Info("something else".into()));
+
+        assert!(state.take_confirm_action().is_none());
+        assert!(matches!(
+            state.pop_up.as_ref().map(|popup| &popup.popup_type),
+            Some(PopupKind::Info(_))
         ));
     }
 

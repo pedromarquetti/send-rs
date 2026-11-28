@@ -35,7 +35,7 @@ use crate::tui::player::{
     FfmpegAudioEngine, FfmpegEngine, PlayState, PlaybackState, Player, RodioEngine,
 };
 pub use crate::tui::player::{PlayKey, PlayTrack};
-use crate::tui::popup::{AudioPopup, ImagePopup, PopupKind, VideoPopup};
+use crate::tui::popup::{AudioPopup, ConfirmAction, ImagePopup, PopupKind, VideoPopup};
 use crate::tui::settings::Settings;
 use crate::tui::state::{AppState, Focus, MediaAction, Mode, Screen};
 use crate::tui::status_bar::StatusBarWidget;
@@ -1737,6 +1737,17 @@ impl App {
     }
 
     async fn handle_popup_key(&mut self, key: KeyEvent) {
+        // A confirmation question is modal: handle it before the generic
+        // dismiss so Esc means "discard the captured action" and only 1/2 are
+        // accepted. Every other key is ignored.
+        if matches!(
+            self.state.pop_up.as_ref().map(|popup| &popup.popup_type),
+            Some(PopupKind::Question { .. })
+        ) {
+            self.handle_question_key(key).await;
+            return;
+        }
+
         if key == self.state.keymap.dismiss {
             self.dismiss_popup();
         }
@@ -1870,16 +1881,6 @@ impl App {
                 let idx = (digit as usize).saturating_sub(1);
                 (idx < msg.msg_actions.len())
                     .then(|| (msg.msg_actions[idx].clone(), msg.message_id.clone()))
-            } else if let PopupKind::Question(_) = &popup.popup_type
-                && let KeyCode::Char(c) = key.code
-                && let Some(digit) = c.to_digit(10)
-            {
-                if let Some(msg) = &self.state.chat_state.selected_message() {
-                    let idx = (digit as usize).saturating_sub(1);
-                    (idx <= 2).then(|| (MessageAction::Delete, msg.message_id.clone()))
-                } else {
-                    None
-                }
             } else {
                 None
             }
@@ -1893,18 +1894,10 @@ impl App {
                     self.state.edit_message(&msg_id);
                 }
                 MessageAction::Delete => {
-                    self.state.create_popup(PopupKind::Question(String::from(
+                    self.state.create_question(
                         "Do you really want to delete this message?",
-                    )));
-
-                    if key == KeyCode::Char('1').into() {
-                        self.state.delete_message(&msg_id).await;
-                        self.state.dismiss_popup();
-                    }
-
-                    if key == KeyCode::Char('2').into() {
-                        self.state.dismiss_popup();
-                    }
+                        ConfirmAction::DeleteMessage(msg_id),
+                    );
                 }
                 MessageAction::Retry => {
                     let _ = msg_id;
@@ -1921,6 +1914,42 @@ impl App {
                     self.state
                         .create_popup(PopupKind::Info(String::from("Copied to clipboard!")));
                 }
+            }
+        }
+    }
+
+    /// Answer the open confirmation question. Only `1` (yes) and `2`/Esc (no)
+    /// are accepted; every other key is ignored so a stray keystroke cannot
+    /// fire the captured action.
+    async fn handle_question_key(&mut self, key: KeyEvent) {
+        let km = self.state.keymap.clone();
+        let confirm = key == KeyCode::Char('1').into();
+        let cancel = key == km.dismiss || key == KeyCode::Char('2').into();
+        if !confirm && !cancel {
+            return;
+        }
+
+        // Extract the action before dismissing: dismissal drops the popup and
+        // its payload. Execution happens after focus has been restored.
+        let action = self.state.take_confirm_action();
+        self.dismiss_popup();
+
+        let Some(action) = action else {
+            return;
+        };
+
+        if !confirm {
+            debug!(?action, "confirmation cancelled");
+            return;
+        }
+
+        debug!(?action, "confirmation accepted");
+        match action {
+            ConfirmAction::DeleteMessage(id) => self.state.delete_message(&id).await,
+            ConfirmAction::SendMedia { .. } => {
+                // Phase 4 wires the confirmed-send path. Phase 2 only guarantees
+                // the captured payload survives dismissal intact.
+                debug!("media send confirmed; send path pending");
             }
         }
     }
@@ -2116,6 +2145,7 @@ impl App {
 mod tests {
     use super::*;
     use crate::backend::MessageMedia;
+    use crate::backend::OutboundMessage;
     use crate::backend::mock::MockMessenger;
     use crate::tui::chat::OpenChat;
     use ratatui::crossterm::event::{KeyCode, KeyEventKind, KeyEventState, KeyModifiers};
@@ -2317,6 +2347,158 @@ mod tests {
             unread_count: 0,
             verified: false,
         }
+    }
+
+    fn outgoing_message(id: &str, text: &str) -> Message {
+        Message {
+            message_id: MessageId::from(id),
+            chat_id: ChatId::Myself,
+            sender: "me".into(),
+            author_id: None,
+            text: text.into(),
+            timestamp: 100,
+            from_me: true,
+            msg_actions: vec![MessageAction::Delete],
+            media: None,
+            reply_to_id: None,
+            reply_ctx: None,
+            pending: false,
+            failed: false,
+        }
+    }
+
+    /// An app whose open chat holds two deletable (local) outgoing messages.
+    async fn app_with_outgoing_messages() -> App {
+        let mut app = test_app().await;
+        let chat = audio_chat();
+        app.state.chat_state.chats = vec![chat.clone()];
+        app.state.chat_state.chat_list_state.select(Some(0));
+        app.state.chat_state.open_chat = Some(OpenChat {
+            chat,
+            history: vec![
+                outgoing_message("local-a", "first"),
+                outgoing_message("local-b", "second"),
+            ],
+            has_more_history: false,
+        });
+        app.state.focus = Focus::Chat;
+        app
+    }
+
+    #[tokio::test]
+    async fn question_yes_deletes_and_no_or_esc_cancels() {
+        let mut app = app_with_outgoing_messages().await;
+
+        // No (2) discards the captured action.
+        app.state.create_question(
+            "delete?",
+            ConfirmAction::DeleteMessage(MessageId::from("local-a")),
+        );
+        app.handle_popup_key(KeyEvent::from(KeyCode::Char('2')))
+            .await;
+        assert!(app.state.pop_up.is_none());
+        assert_eq!(app.state.focus, Focus::Chat);
+        assert_eq!(
+            app.state
+                .chat_state
+                .open_chat
+                .as_ref()
+                .unwrap()
+                .history
+                .len(),
+            2
+        );
+
+        // Esc also discards it.
+        app.state.create_question(
+            "delete?",
+            ConfirmAction::DeleteMessage(MessageId::from("local-a")),
+        );
+        app.handle_popup_key(KeyEvent::from(KeyCode::Esc)).await;
+        assert!(app.state.pop_up.is_none());
+        assert_eq!(
+            app.state
+                .chat_state
+                .open_chat
+                .as_ref()
+                .unwrap()
+                .history
+                .len(),
+            2
+        );
+
+        // Yes (1) executes the captured action.
+        app.state.create_question(
+            "delete?",
+            ConfirmAction::DeleteMessage(MessageId::from("local-a")),
+        );
+        app.handle_popup_key(KeyEvent::from(KeyCode::Char('1')))
+            .await;
+        assert!(app.state.pop_up.is_none());
+        let history = &app.state.chat_state.open_chat.as_ref().unwrap().history;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].message_id, MessageId::from("local-b"));
+    }
+
+    #[tokio::test]
+    async fn delete_question_uses_the_captured_message_after_selection_changes() {
+        let mut app = app_with_outgoing_messages().await;
+        app.state.chat_state.message_list_state.select(Some(0));
+
+        app.state.create_question(
+            "delete?",
+            ConfirmAction::DeleteMessage(MessageId::from("local-a")),
+        );
+
+        // Move the selection to the other message while the prompt is open.
+        app.state.chat_state.message_list_state.select(Some(1));
+
+        app.handle_popup_key(KeyEvent::from(KeyCode::Char('1')))
+            .await;
+
+        // The originally captured message is deleted, not the selected one.
+        let history = &app.state.chat_state.open_chat.as_ref().unwrap().history;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].message_id, MessageId::from("local-b"));
+    }
+
+    #[tokio::test]
+    async fn send_media_question_is_not_confused_with_the_selected_message() {
+        let mut app = app_with_outgoing_messages().await;
+        app.state.chat_state.message_list_state.select(Some(0));
+
+        app.state.create_question(
+            "send clipboard-image.png?",
+            ConfirmAction::SendMedia {
+                chat: ChatId::Myself,
+                outgoing: OutboundMessage::Media {
+                    kind: MediaKind::Image,
+                    data: Arc::from(&b"fake png"[..]),
+                    file_name: "clipboard-image.png".into(),
+                    caption: None,
+                },
+                fallback_text: None,
+            },
+        );
+
+        // Focus/selection churn must not retarget a captured send.
+        app.state.chat_state.message_list_state.select(Some(1));
+
+        app.handle_popup_key(KeyEvent::from(KeyCode::Char('1')))
+            .await;
+
+        // Confirming a send never deletes the selected message.
+        assert!(app.state.pop_up.is_none());
+        assert_eq!(
+            app.state
+                .chat_state
+                .open_chat
+                .as_ref()
+                .unwrap()
+                .history
+                .len(),
+            2
+        );
     }
 
     #[tokio::test]

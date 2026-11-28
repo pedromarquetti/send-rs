@@ -3,12 +3,61 @@ use ratatui::{prelude::*, widgets};
 use std::fmt::Debug;
 use std::time::Instant;
 
-use crate::backend::{Message, MessageAction};
+use crate::backend::{ChatId, Message, MessageAction, MessageId, OutboundMessage};
 use crate::helpers::{calc_height, popup_area, wrap_text};
 use crate::tui::chat::chat_widget::format_timestamp;
 use crate::tui::image::{ImageWidget, ImageWidgetState, VideoWidget, VideoWidgetState};
 use crate::tui::player::{PlayState, PlaybackState};
 use crate::tui::state::PopupState;
+
+/// The action a confirmation question runs when the user answers Yes. The
+/// payload is captured when the question opens, so it cannot drift with the
+/// chat or message selection while the prompt is on screen.
+pub enum ConfirmAction {
+    DeleteMessage(MessageId),
+    SendMedia {
+        chat: ChatId,
+        outgoing: OutboundMessage,
+        /// Text to restore into the Write box when the user declines a
+        /// path-text paste. `None` for clipboard-acquired media.
+        fallback_text: Option<String>,
+    },
+}
+
+impl Debug for ConfirmAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DeleteMessage(id) => f.debug_tuple("DeleteMessage").field(id).finish(),
+            Self::SendMedia {
+                chat,
+                outgoing,
+                fallback_text,
+            } => {
+                // Never dump the media byte buffer into a debug line.
+                let outgoing = match outgoing {
+                    OutboundMessage::Text { text } => {
+                        format!("Text {{ chars: {} }}", text.chars().count())
+                    }
+                    OutboundMessage::Media {
+                        kind,
+                        data,
+                        file_name,
+                        caption,
+                    } => format!(
+                        "Media {{ kind: {kind:?}, bytes: {}, file_name: {file_name:?}, caption: {caption:?} }}",
+                        data.len()
+                    ),
+                };
+
+                f.debug_struct("SendMedia")
+                    .field("chat", chat)
+                    .field("outgoing", &outgoing)
+                    .field("fallback_text", fallback_text)
+                    .finish()
+            }
+        }
+    }
+}
 
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
@@ -20,7 +69,10 @@ pub enum PopupKind {
     Image(ImagePopup),
     Audio(AudioPopup),
     Video(VideoPopup),
-    Question(String),
+    Question {
+        prompt: String,
+        action: ConfirmAction,
+    },
 }
 
 pub struct ImagePopup {
@@ -162,8 +214,8 @@ impl StatefulWidget for &mut PopUp {
         };
 
         match &mut state.popup_type {
-            PopupKind::Question(data) => {
-                let total_lines = data.lines().count();
+            PopupKind::Question { prompt, .. } => {
+                let total_lines = prompt.lines().count();
                 let popup_height = (total_lines as u16 + 3)
                     .min(area.height.saturating_sub(4))
                     .max(5);
@@ -175,7 +227,7 @@ impl StatefulWidget for &mut PopUp {
 
                 let options: Vec<Span> = vec![Span::from(" [1] Yes "), Span::from(" [2] No ")];
 
-                Paragraph::new(format!("{data}\n\n{}", Line::from(options)))
+                Paragraph::new(format!("{prompt}\n\n{}", Line::from(options)))
                     .style(text_style)
                     .block(block.clone())
                     .render(popup_area, buf);
