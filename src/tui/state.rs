@@ -12,12 +12,12 @@ use std::time::{Duration, Instant};
 use crate::audio::{self, MicCaptureBox};
 use crate::backend::{
     BackendError, BackendEvent, Chat, ChatId, LoginStepState, MediaKind, Message, MessageId,
-    MessengerKind, OutboundMessage, Provider,
+    MessageMedia, MessengerKind, OutboundMessage, Provider,
 };
 use crate::config::{Config, Keymap};
 use crate::notify::{Notice, to_notice};
 use crate::tui::chat::{ChatState, OpenChat};
-use crate::tui::loading::{LoadingArea, LoadingState};
+use crate::tui::loading::{LoadingArea, LoadingSpinner, LoadingState};
 use crate::tui::paste::{self, ClipboardContent, PasteInput};
 use crate::tui::player::PlaybackState;
 use crate::tui::popup::{AudioPopup, ConfirmAction, ImagePopup, PopupKind, VideoPopup};
@@ -135,6 +135,18 @@ pub struct AppState {
     pub chatlist_sync_pending: usize,
     pub backend_status: Option<String>,
     pub retry_draft: Option<RetryDraft>,
+
+    /// Payloads of media sends that failed and can be retried from the failed
+    /// message itself. Keyed by the local (optimistic) message id.
+    pub failed_uploads: HashMap<MessageId, RetryDraft>,
+
+    /// Monotonic counter for the local ids of optimistic media messages.
+    local_media_seq: u64,
+
+    /// One shared animation frame, ticked once per draw. Drives the pending
+    /// upload label in the chat and the message popup without needing a
+    /// separate spinner per upload.
+    pub animation: LoadingSpinner,
 
     /// Set while a provider is flood-waiting; the deadline drives the live
     /// countdown in the status bar.
@@ -254,6 +266,9 @@ impl AppState {
             chatlist_sync_pending: 0,
             backend_status: None,
             retry_draft: None,
+            failed_uploads: HashMap::new(),
+            local_media_seq: 0,
+            animation: LoadingSpinner::default(),
             rate_limit: None,
             provider_connected: HashSet::new(),
             loading: None,
@@ -956,7 +971,7 @@ impl AppState {
                     .open_chat
                     .as_ref()
                     .map(|open| open.chat.id.clone())
-                && let Some(outgoing) = paste::path_paste_media(&trimmed)
+                && let Some(outgoing) = paste::path_paste_media(trimmed)
             {
                 let prompt = Self::send_media_question(&outgoing);
                 self.create_question(
@@ -970,7 +985,7 @@ impl AppState {
                 return;
             }
 
-            self.write.insert_str(&trimmed);
+            self.write.insert_str(&text);
         }
         if let Some(state) = self.login_state.as_mut()
             && self.screen == Screen::Login
@@ -1026,11 +1041,17 @@ impl AppState {
         }
     }
 
-    /// Send media the user confirmed pasting. The chat is captured with the
-    /// paste; if it is no longer the open chat, abort instead of sending to a
-    /// different conversation. The Write box and its draft are left untouched:
-    /// they may hold an unrelated message.
-    pub async fn send_confirmed_media(&mut self, chat: ChatId, outgoing: OutboundMessage) {
+    /// Start a media send. The chat is captured with the paste; if it is no
+    /// longer the open chat, abort instead of sending to a different
+    /// conversation. On success the message is represented immediately by a
+    /// local `pending` message (returned with its draft) so the caller can run
+    /// the upload in the background. The Write box and its draft are left
+    /// untouched: they may hold an unrelated message.
+    pub fn begin_media_send(
+        &mut self,
+        chat: ChatId,
+        outgoing: OutboundMessage,
+    ) -> Option<(MessageId, RetryDraft)> {
         let still_open = self
             .chat_state
             .open_chat
@@ -1042,11 +1063,109 @@ impl AppState {
                 "{} is no longer the open chat; pasted media was not sent",
                 chat.platform()
             )));
-            return;
+            return None;
         }
 
-        let reply_to = self.chat_state.pending_reply.take().map(|i| i.message_id);
-        self.send_outbound(&chat, outgoing, reply_to).await;
+        let (kind, file_name, caption) = match &outgoing {
+            OutboundMessage::Media {
+                kind,
+                file_name,
+                caption,
+                ..
+            } => (kind.clone(), file_name.clone(), caption.clone()),
+            // Only media uses the background upload path; text sends are
+            // synchronous and keep their own flow.
+            OutboundMessage::Text { .. } => return None,
+        };
+
+        let reply_to = self.chat_state.pending_reply.take().map(|m| m.message_id);
+
+        self.local_media_seq = self.local_media_seq.wrapping_add(1);
+        let local_id = MessageId::from(format!("local-upload-{}", self.local_media_seq));
+
+        self.chat_state.push_incoming(Message {
+            message_id: local_id.clone(),
+            chat_id: chat.clone(),
+            sender: String::from("You"),
+            author_id: None,
+            text: caption.clone().unwrap_or_default(),
+            timestamp: crate::helpers::now(),
+            from_me: true,
+            msg_actions: Vec::new(),
+            media: Some(MessageMedia {
+                kind,
+                caption,
+                file_name: Some(file_name),
+            }),
+            reply_to_id: reply_to.clone(),
+            reply_ctx: None,
+            pending: true,
+            failed: false,
+        });
+
+        Some((
+            local_id,
+            RetryDraft {
+                chat,
+                msg: outgoing,
+                message_id: reply_to,
+            },
+        ))
+    }
+
+    /// Apply the result of a background media upload. Success replaces the
+    /// local pending message with the provider's confirmed echo; failure flips
+    /// it to `failed` and keeps its payload for a user-initiated retry. A
+    /// cancelled send has no local message left, so a late failure is ignored
+    /// (a late success still shows the message, because it really was sent).
+    pub fn finish_media_send(
+        &mut self,
+        local_id: MessageId,
+        draft: RetryDraft,
+        result: Result<Message, BackendError>,
+    ) {
+        match result {
+            Ok(confirmed) => {
+                self.chat_state.remove_message(&local_id);
+
+                let sent_ts = confirmed.timestamp;
+                let sent_chat_id = confirmed.chat_id.clone();
+
+                self.chat_state.upsert_chat(Chat {
+                    id: sent_chat_id,
+                    last_message_ts: Some(sent_ts),
+                    ..Default::default()
+                });
+
+                self.chat_state.push_incoming(confirmed);
+            }
+            Err(error) => {
+                let Some(mut message) = self.chat_state.find_message(&local_id).cloned() else {
+                    // The user cancelled while the upload was in flight.
+                    return;
+                };
+
+                message.pending = false;
+                message.failed = true;
+                self.chat_state.update_message(message);
+
+                warn!(chat = ?draft.chat, %error, "media upload failed");
+                self.failed_uploads.insert(local_id, draft);
+            }
+        }
+    }
+
+    /// Take a failed media payload and put its message back into the pending
+    /// state so the caller can re-spawn the upload.
+    pub fn begin_retry(&mut self, local_id: &MessageId) -> Option<RetryDraft> {
+        let mut message = self.chat_state.find_message(local_id)?.clone();
+        let draft = self.failed_uploads.remove(local_id)?;
+
+        message.pending = true;
+        message.failed = false;
+        self.chat_state.update_message(message);
+
+        Some(draft)
     }
 
     /// Send `outgoing` to `chat_id` quoting `reply_to`, echoing the confirmed
@@ -1111,12 +1230,12 @@ impl AppState {
     }
 
     /// Stop push-to-talk recording, encode the take as an Opus voice note and
-    /// send it to the selected chat (quoting any pending reply). An empty take
-    /// is dropped without sending.
-    pub async fn finish_recording(&mut self) {
-        let Some(mut recording) = self.recording.take() else {
-            return;
-        };
+    /// hand it to the caller for a background send (quoting any pending reply).
+    /// When the target chat is not open there is no pending bubble to show, so
+    /// fall back to the synchronous send and return `None`. An empty take is
+    /// dropped without sending.
+    pub async fn finish_recording(&mut self) -> Option<(MessageId, RetryDraft)> {
+        let mut recording = self.recording.take()?;
 
         let sample_rate = recording.recorder.sample_rate();
         let pcm = recording.recorder.finish();
@@ -1124,20 +1243,18 @@ impl AppState {
         let ogg = match audio::encode_opus_ogg(&pcm, sample_rate, 1) {
             Ok(ogg) => ogg,
             Err(audio::AudioError::EmptyRecording) => {
-                return;
+                return None;
             }
             Err(e) => {
                 self.create_popup(PopupKind::Error(format!("Failed to encode recording: {e}")));
-                return;
+                return None;
             }
         };
 
         let Some(chat) = self.chat_state.selected_chat().cloned() else {
             self.create_popup(PopupKind::Error(String::from("No chat selected")));
-            return;
+            return None;
         };
-
-        let reply_to = self.chat_state.pending_reply.take().map(|i| i.message_id);
 
         let outgoing = OutboundMessage::Media {
             kind: MediaKind::Audio {
@@ -1150,7 +1267,19 @@ impl AppState {
             caption: None,
         };
 
-        self.send_outbound(&chat.id, outgoing, reply_to).await;
+        let is_open = self
+            .chat_state
+            .open_chat
+            .as_ref()
+            .is_some_and(|open| open.chat.id == chat.id);
+
+        if is_open {
+            self.begin_media_send(chat.id, outgoing)
+        } else {
+            let reply_to = self.chat_state.pending_reply.take().map(|m| m.message_id);
+            self.send_outbound(&chat.id, outgoing, reply_to).await;
+            None
+        }
     }
 
     /// Discard the current recording without sending.
@@ -1218,8 +1347,13 @@ impl AppState {
 
         match send_result {
             Ok(confirmed) => {
-                self.write.clear();
-                self.chat_state.drafts.remove(&draft.chat);
+                // A media retry (voice note sent from a non-open chat) may have
+                // an unrelated Write draft behind it; only a text retry owns the
+                // box.
+                if matches!(draft.msg, OutboundMessage::Text { .. }) {
+                    self.write.clear();
+                    self.chat_state.drafts.remove(&draft.chat);
+                }
 
                 let sent_ts = confirmed.timestamp;
                 let sent_chat_id = confirmed.chat_id.clone();
@@ -2564,6 +2698,164 @@ mod tests {
         });
         state.focus = Focus::Write;
         (state, chat)
+    }
+
+    #[tokio::test]
+    async fn media_upload_bubble_cancels_and_retries_without_touching_the_draft() {
+        let (mut state, chat) = state_with_open_chat().await;
+        state.write.insert_str("unrelated draft");
+
+        let reply = Message {
+            message_id: MessageId::from("reply-target"),
+            chat_id: chat.id.clone(),
+            sender: "Alice".into(),
+            author_id: None,
+            text: "quote me".into(),
+            timestamp: crate::helpers::now(),
+            from_me: false,
+            msg_actions: Vec::new(),
+            media: None,
+            reply_to_id: None,
+            reply_ctx: None,
+            pending: false,
+            failed: false,
+        };
+        state.chat_state.pending_reply = Some(reply.clone());
+
+        let (local_id, draft) = state
+            .begin_media_send(chat.id.clone(), clipboard_png())
+            .expect("an open chat starts a media send");
+
+        // The optimistic bubble is pending, carries the media metadata, and
+        // captured the pending reply at send time.
+        let local = state
+            .chat_state
+            .find_message(&local_id)
+            .cloned()
+            .expect("pending bubble is in history");
+        assert!(local.pending);
+        assert!(!local.failed);
+        assert_eq!(local.chat_id, chat.id);
+        assert_eq!(
+            local.media.as_ref().and_then(|m| m.file_name.as_deref()),
+            Some("clipboard-image.png")
+        );
+        assert_eq!(local.reply_to_id.as_ref(), Some(&reply.message_id));
+        assert_eq!(draft.chat, chat.id);
+        assert_eq!(draft.message_id.as_ref(), Some(&reply.message_id));
+        assert_eq!(state.write.lines().join("\n"), "unrelated draft");
+        assert!(state.chat_state.pending_reply.is_none());
+
+        // Failure keeps the bubble (marked failed) and stores the payload for a
+        // user-initiated retry. It never clears the Write draft or opens a popup.
+        state.finish_media_send(
+            local_id.clone(),
+            draft.clone(),
+            Err(BackendError::Other("upload exploded".into())),
+        );
+        let failed = state
+            .chat_state
+            .find_message(&local_id)
+            .cloned()
+            .expect("failed bubble stays visible");
+        assert!(failed.failed);
+        assert!(!failed.pending);
+        assert!(state.failed_uploads.contains_key(&local_id));
+        assert_eq!(state.write.lines().join("\n"), "unrelated draft");
+        assert!(state.pop_up.is_none());
+
+        // Retry flips the same bubble back to pending and returns the payload.
+        let retry = state
+            .begin_retry(&local_id)
+            .expect("a failed upload is retryable");
+        let pending = state
+            .chat_state
+            .find_message(&local_id)
+            .cloned()
+            .expect("retried bubble stays visible");
+        assert!(pending.pending);
+        assert!(!pending.failed);
+        assert!(state.failed_uploads.is_empty());
+        assert_eq!(retry.chat, chat.id);
+
+        // Success replaces the local bubble with the confirmed echo.
+        let confirmed = Message {
+            message_id: MessageId::from("confirmed-1"),
+            chat_id: chat.id.clone(),
+            sender: "You".into(),
+            author_id: None,
+            text: "Image, click to show".into(),
+            timestamp: crate::helpers::now(),
+            from_me: true,
+            msg_actions: Vec::new(),
+            media: Some(MessageMedia {
+                kind: MediaKind::Image,
+                caption: None,
+                file_name: Some("clipboard-image.png".into()),
+            }),
+            reply_to_id: Some(reply.message_id.clone()),
+            reply_ctx: None,
+            pending: false,
+            failed: false,
+        };
+        state.finish_media_send(local_id.clone(), retry, Ok(confirmed));
+
+        assert!(state.chat_state.find_message(&local_id).is_none());
+        assert!(
+            state
+                .chat_state
+                .find_message(&MessageId::from("confirmed-1"))
+                .is_some()
+        );
+        assert_eq!(state.write.lines().join("\n"), "unrelated draft");
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_pending_upload_drops_a_late_failure() {
+        let (mut state, chat) = state_with_open_chat().await;
+        let (local_id, draft) = state
+            .begin_media_send(chat.id.clone(), clipboard_png())
+            .expect("an open chat starts a media send");
+
+        // The UI removes the bubble and the payload on cancel; a failure that
+        // arrives afterwards must not resurrect it.
+        state.chat_state.remove_message(&local_id);
+        state.finish_media_send(
+            local_id.clone(),
+            draft,
+            Err(BackendError::Other("late failure".into())),
+        );
+
+        assert!(state.chat_state.find_message(&local_id).is_none());
+        assert!(state.failed_uploads.is_empty());
+    }
+
+    #[tokio::test]
+    async fn begin_media_send_rejects_a_chat_that_is_no_longer_open() {
+        let (mut state, chat) = state_with_open_chat().await;
+
+        let other = ChatId::Telegram(9999);
+        assert!(
+            state.begin_media_send(other, clipboard_png()).is_none(),
+            "a stale chat must not start an upload"
+        );
+        assert!(matches!(
+            state.pop_up.as_ref().map(|popup| &popup.popup_type),
+            Some(PopupKind::Error(message)) if message.contains("no longer the open chat")
+        ));
+        assert!(
+            state
+                .chat_state
+                .open_chat
+                .as_ref()
+                .unwrap()
+                .history
+                .is_empty()
+        );
+        assert_eq!(
+            state.chat_state.open_chat.as_ref().unwrap().chat.id,
+            chat.id
+        );
     }
 
     #[tokio::test]
@@ -5561,7 +5853,7 @@ mod tests {
         let area = Rect::new(0, 0, 80, 24);
         let mut buf = Buffer::empty(area);
         let tag = app_state().await.chat_state.get_tag().unwrap_or("");
-        (&mut PopUp::new(tag)).render(area, &mut buf, &mut popup);
+        (&mut PopUp::new(tag, 0)).render(area, &mut buf, &mut popup);
     }
 
     #[tokio::test]
@@ -5877,7 +6169,7 @@ mod tests {
         let area = Rect::new(0, 0, 80, 24);
         let mut buf = Buffer::empty(area);
         let tag = app_state().await.chat_state.get_tag().unwrap_or("");
-        (&mut PopUp::new(tag)).render(area, &mut buf, &mut popup);
+        (&mut PopUp::new(tag, 0)).render(area, &mut buf, &mut popup);
 
         let rendered: String = buf.content.iter().map(|c| c.symbol()).collect();
         assert!(rendered.contains("Audio"), "audio label missing");
@@ -5898,7 +6190,7 @@ mod tests {
         let area = Rect::new(0, 0, 100, 30);
         let mut buf = Buffer::empty(area);
         let tag = app_state().await.chat_state.get_tag().unwrap_or("");
-        (&mut PopUp::new(tag)).render(area, &mut buf, &mut popup);
+        (&mut PopUp::new(tag, 0)).render(area, &mut buf, &mut popup);
 
         // The popup border is the outermost non-blank cell on each edge; the
         // 90% clamp plus centring must leave a margin all the way round.
@@ -5936,7 +6228,7 @@ mod tests {
         let area = Rect::new(0, 0, 80, 24);
         let mut buf = Buffer::empty(area);
         let tag = app_state().await.chat_state.get_tag().unwrap_or("");
-        (&mut PopUp::new(tag)).render(area, &mut buf, &mut popup);
+        (&mut PopUp::new(tag, 0)).render(area, &mut buf, &mut popup);
 
         let rendered: String = buf.content.iter().map(|c| c.symbol()).collect();
         assert!(
@@ -5971,7 +6263,7 @@ mod tests {
             );
             let area = Rect::new(0, 0, 80, height);
             let mut buf = Buffer::empty(area);
-            (&mut PopUp::new("")).render(area, &mut buf, &mut popup);
+            (&mut PopUp::new("", 0)).render(area, &mut buf, &mut popup);
 
             // The popup is centred, so measure from its own left border column
             // and top row rather than the screen edges.
@@ -6018,7 +6310,7 @@ mod tests {
         let area = Rect::new(0, 0, 80, 24);
         let mut buf = Buffer::empty(area);
         let tag = app_state().await.chat_state.get_tag().unwrap_or("");
-        (&mut PopUp::new(tag)).render(area, &mut buf, &mut popup);
+        (&mut PopUp::new(tag, 0)).render(area, &mut buf, &mut popup);
 
         let rows: Vec<String> = buf
             .content
@@ -6084,7 +6376,7 @@ mod tests {
         // viewport pushes it out of sight instead of pinning it.
         popup.scroll_idx = 99;
         let mut buf = Buffer::empty(area);
-        (&mut PopUp::new(tag)).render(area, &mut buf, &mut popup);
+        (&mut PopUp::new(tag, 0)).render(area, &mut buf, &mut popup);
         let scrolled: String = buf.content.iter().map(|c| c.symbol()).collect();
         assert!(
             !scrolled.contains("w001"),
@@ -6115,7 +6407,7 @@ mod tests {
             );
             let area = Rect::new(0, 0, 80, 24);
             let mut buf = Buffer::empty(area);
-            (&mut PopUp::new(tag)).render(area, &mut buf, &mut popup);
+            (&mut PopUp::new(tag, 0)).render(area, &mut buf, &mut popup);
             buf.content.iter().map(|c| c.symbol()).collect::<String>()
         };
 
@@ -6152,7 +6444,7 @@ mod tests {
         let area = Rect::new(0, 0, 80, 24);
         let mut buf = Buffer::empty(area);
         let tag = app_state().await.chat_state.get_tag().unwrap_or("");
-        (&mut PopUp::new(tag)).render(area, &mut buf, &mut popup);
+        (&mut PopUp::new(tag, 0)).render(area, &mut buf, &mut popup);
 
         let rendered: String = buf.content.iter().map(|c| c.symbol()).collect();
         assert!(
@@ -6173,7 +6465,7 @@ mod tests {
         let area = Rect::new(0, 0, 80, 24);
         let mut buf = Buffer::empty(area);
         let tag = app_state().await.chat_state.get_tag().unwrap_or("");
-        (&mut PopUp::new(tag)).render(area, &mut buf, &mut popup);
+        (&mut PopUp::new(tag, 0)).render(area, &mut buf, &mut popup);
 
         let rendered: String = buf.content.iter().map(|c| c.symbol()).collect();
         assert!(rendered.contains("no ffmpeg on PATH"), "error note missing");
@@ -6205,7 +6497,7 @@ mod tests {
         let area = Rect::new(0, 0, 80, 24);
         let mut buf = Buffer::empty(area);
         let tag = app_state().await.chat_state.get_tag().unwrap_or("");
-        (&mut PopUp::new(tag)).render(area, &mut buf, &mut popup);
+        (&mut PopUp::new(tag, 0)).render(area, &mut buf, &mut popup);
 
         let rendered: String = buf.content.iter().map(|c| c.symbol()).collect();
         assert!(
@@ -6227,7 +6519,7 @@ mod tests {
         let area = Rect::new(0, 0, 80, 24);
         let mut buf = Buffer::empty(area);
         let tag = app_state().await.chat_state.get_tag().unwrap_or("");
-        (&mut PopUp::new(tag)).render(area, &mut buf, &mut popup);
+        (&mut PopUp::new(tag, 0)).render(area, &mut buf, &mut popup);
         let rendered: String = buf.content.iter().map(|c| c.symbol()).collect();
         assert!(!rendered.contains("⚠"), "no error note without a failure");
     }
@@ -6356,10 +6648,30 @@ mod tests {
         });
 
         state.recording = Some(AudioRecording::new(Box::new(fake_mic(0.25))));
-        state.finish_recording().await;
+        let (local_id, draft) = state
+            .finish_recording()
+            .await
+            .expect("an open chat returns a pending upload");
 
         assert!(!state.recording_active());
         assert!(state.retry_draft.is_none(), "send should have succeeded");
+
+        // The take is represented by a pending bubble until the upload result
+        // arrives; deliver it inline here.
+        let pending = state
+            .chat_state
+            .find_message(&local_id)
+            .cloned()
+            .expect("voice bubble is pending");
+        assert!(pending.pending);
+
+        let result = state
+            .chat_owner(&draft.chat)
+            .expect("mock owns the chat")
+            .send(&draft.chat, &draft.msg, draft.message_id.clone())
+            .await;
+        state.finish_media_send(local_id, draft, result);
+
         let echoed = state
             .chat_state
             .open_chat

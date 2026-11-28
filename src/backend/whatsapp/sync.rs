@@ -788,6 +788,22 @@ pub(super) struct CdnFields {
     pub(super) streaming_sidecar: Option<Vec<u8>>,
 }
 
+/// The MIME type WhatsApp should advertise for outbound image bytes. The file
+/// name is the only format hint the provider-neutral payload carries; unknown
+/// extensions fall back to JPEG, which is what the app used to hardcode.
+fn image_mime(file_name: &str) -> &'static str {
+    match Path::new(file_name)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("webp") => "image/webp",
+        _ => "image/jpeg",
+    }
+}
+
 /// Build the outbound `wa::Message` for uploaded bytes, mapping the
 /// provider-neutral kind onto WhatsApp's media sub-protos and embedding the
 /// reply context resolved once by the caller, so every media kind carries
@@ -824,7 +840,7 @@ pub(super) fn outbound_media_message(
                 file_sha256: Some(file_sha256.to_vec()),
                 file_length: Some(file_length),
                 media_key_timestamp: Some(media_key_timestamp),
-                mimetype: Some("image/jpeg".into()),
+                mimetype: Some(image_mime(file_name).into()),
                 caption,
                 context_info: context_info.map(MessageField::some).unwrap_or_default(),
                 ..Default::default()

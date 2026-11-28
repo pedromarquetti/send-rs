@@ -1,6 +1,7 @@
 # Welcome to Sender!
 
 <!--toc:start-->
+
 - [Welcome to Sender!](#welcome-to-sender)
   - [System requirements](#system-requirements)
     - [Requirements for **audio recording**](#requirements-for-audio-recording)
@@ -32,6 +33,7 @@
   - [Demo](#demo)
   - [Known bugs/TODO list](#known-bugstodo-list)
   - [Inspirations](#inspirations)
+
 <!--toc:end-->
 
 Sender is an TUI app for interacting with Whatsapp AND telegram (maybe more in
@@ -137,9 +139,9 @@ can do for itself.
 - [x] Audio playback
 - [x] Video playback - frames and the first audio stream are decoded through
       FFmpeg
-- [ ] Send images / video / files - the provider backends can upload media, but
-      the TUI has no path to attach them: only audio (voice notes) is composed
-      in-app
+- [x] Send images / video / files - paste a copied file path or an image with
+      `ctrl+v (default)`, confirm, and the upload runs in the background with a
+      pending message you can cancel or retry
 - [x] Send audio
 - [x] Support for notifications
 - [x] Ordered chat list - All chats, ordered by pinned/most recent.
@@ -343,27 +345,27 @@ dormant (no connection, no QR). To exercise the offline-recovery path:
 
 ## Controls / Key Bindings
 
-| Keys        | Pane / Mode      | Action                                                                                                                                                                  |
-| ----------- | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `j/k`       | -                | go up (k) or down (j)                                                                                                                                                   |
-| `Enter`     | Chat list        | select chat                                                                                                                                                             |
-| `Tab`       | -                | Change pane focus (Chat list → Chat → Write)                                                                                                                            |
-| `Esc`       | -                | Remove focus from 'write message' or dismiss error/info dialog                                                                                                          |
-| `Ctrl+c`    | -                | Quit app                                                                                                                                                                |
-| `s`         | Normal mode      | open settings                                                                                                                                                           |
-| `i`         | Chat             | Focus on 'write message'                                                                                                                                                |
-| `PgUp/PgDn` | Chat             | Page up / down on chat history (fixed, not configurable)                                                                                                                |
-| `Enter`     | Write message    | Send message (configurable)                                                                                                                                             |
-| `Alt+Enter` | Write message    | Insert newline. `Shift+Enter` also works but only on terminals that report modifier keys on Enter (kitty, foot, WezTerm, Alacritty; not GNOME Terminal or a plain TTY). |
-| `Enter`     | Settings         | Select items (use j/k for scrolling)                                                                                                                                    |
-| `r`         | Normal mode      | Force a reconnect when a provider is stuck in the "connection lost" state (e.g. after consecutive Telegram-stream failures)                                             |
-| `/`         | Chat / Chat List | Search for Messages in Chat or Chats in Chat List                                                                                                                       |
-| `g`         | Chat / Chat List | Go to the top of the list                                                                                                                                               |
-| `a`         | Chat / Pop Up    | Press and hold to start audio recording -> release to send. Chat: send audio to chat. Select message: reply to message with audio                                       |
-| `Ctrl+V`    | Write message    | Probe the clipboard for an image or one copied file and offer to send it; plain text pastes normally. Rebind `paste_media` if the terminal intercepts it.               |
-| `Space`     | Pop Up           | Play/pause media playback in Popup                                                                                                                                      |
-| `<`         | Pop Up           | Seek back                                                                                                                                                               |
-| `>`         | Pop Up           | Seek forward                                                                                                                                                            |
+| Keys        | Pane / Mode      | Action                                                                                                                                                                           |
+| ----------- | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `j/k`       | -                | go up (k) or down (j)                                                                                                                                                            |
+| `Enter`     | Chat list        | select chat                                                                                                                                                                      |
+| `Tab`       | -                | Change pane focus (Chat list → Chat → Write)                                                                                                                                     |
+| `Esc`       | -                | Remove focus from 'write message' or dismiss error/info dialog                                                                                                                   |
+| `Ctrl+c`    | -                | Quit app                                                                                                                                                                         |
+| `s`         | Normal mode      | open settings                                                                                                                                                                    |
+| `i`         | Chat             | Focus on 'write message'                                                                                                                                                         |
+| `PgUp/PgDn` | Chat             | Page up / down on chat history (fixed, not configurable)                                                                                                                         |
+| `Enter`     | Write message    | Send message (configurable)                                                                                                                                                      |
+| `Alt+Enter` | Write message    | Insert newline. `Shift+Enter` also works but only on terminals that report modifier keys on Enter (kitty, foot, WezTerm, Alacritty; not GNOME Terminal or a plain TTY).          |
+| `Enter`     | Settings         | Select items (use j/k for scrolling)                                                                                                                                             |
+| `r`         | Normal mode      | Force a reconnect when a provider is stuck in the "connection lost" state (e.g. after consecutive Telegram-stream failures)                                                      |
+| `/`         | Chat / Chat List | Search for Messages in Chat or Chats in Chat List                                                                                                                                |
+| `g`         | Chat / Chat List | Go to the top of the list                                                                                                                                                        |
+| `a`         | Chat / Pop Up    | Press and hold to start audio recording -> release to send. Chat: send audio to chat. Select message: reply to message with audio                                                |
+| `Ctrl+V`    | Write message    | Probe the clipboard for an image or one copied file and offer to send it (`1` send, `2` cancel); plain text pastes normally. Rebind `paste_media` if the terminal intercepts it. |
+| `Space`     | Pop Up           | Play/pause media playback in Popup                                                                                                                                               |
+| `<`         | Pop Up           | Seek back                                                                                                                                                                        |
+| `>`         | Pop Up           | Seek forward                                                                                                                                                                     |
 
 > All keys except `PgUp/PgDn` are configurable in the config file.
 
@@ -372,6 +374,35 @@ dormant (no connection, no QR). To exercise the offline-recovery path:
 Only limitations imposed by the underlying libraries and their protocols —
 things senders cannot implement regardless of effort. Features that the
 libraries already support but senders has not wired up yet are not listed here.
+
+### Sending pasted media
+
+- Paste only with the Write box focused, and only one file at a time. The
+  sibling paths work with `ctrl+shift+v` (the terminal's bracketed paste) and
+  `ctrl+v` (the clipboard probe) alike; surrounding whitespace and a trailing
+  line ending on a copied path are ignored.
+- A pasted file has no caption; it is sent exactly as read. Images are sent as
+  photos, everything else as a document.
+- Many terminals intercept `ctrl+v` themselves. If nothing attaches, rebind
+  `paste_media` to a key the terminal forwards.
+- On Linux the clipboard is read through `arboard`'s X11/XWayland backend.
+  Native Wayland sessions need the `wayland-data-control` feature, which is not
+  enabled.
+- The upload runs in the background: the message appears immediately as
+  `… uploading`, and you can keep using the app. Selecting it and choosing
+  Delete cancels the upload. Cancellation is best-effort: neither grammers nor
+  whatsapp-rust exposes a cancel call, so the pending send future is dropped
+  (the in-flight request is cancelled and the message is not submitted). A send
+  that already reached the provider's `send_message` step may still be
+  delivered.
+- If the chat is reloaded while an upload is in flight, the optimistic message
+  is replaced by provider history and can no longer be cancelled from the list;
+  the upload still completes.
+- A failed upload stays in the chat as `⚠ failed` with `[1] Retry [2] Delete`.
+  Retrying is manual: there is no automatic retry. The retry payload lives in
+  memory, so restarting the app drops it.
+- Pasted media never triggers a notification; notifications only come from
+  incoming provider messages.
 
 ### Video playback
 

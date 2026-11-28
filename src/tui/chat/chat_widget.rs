@@ -32,6 +32,9 @@ pub struct ChatWidget<'a> {
     /// Live push-to-talk indicator: `(whole seconds, RMS level)`, `None` while
     /// no take is in flight.
     recording: Option<(u64, f32)>,
+    /// Shared animation frame from `AppState`, used by the pending-upload label
+    /// when no loading indication is active.
+    animation_frame: u8,
 }
 
 impl<'a> ChatWidget<'a> {
@@ -45,6 +48,7 @@ impl<'a> ChatWidget<'a> {
         message_needle: Option<String>,
         loading: Option<&'a LoadingState>,
         recording: Option<(u64, f32)>,
+        animation_frame: u8,
     ) -> Self {
         Self {
             focus,
@@ -55,12 +59,16 @@ impl<'a> ChatWidget<'a> {
             message_needle,
             loading,
             recording,
+            animation_frame,
         }
     }
 
-    /// Current animation frame, taken from the active loading state.
+    /// Current animation frame: the active loading state wins, otherwise the
+    /// shared frame keeps pending-upload labels spinning.
     fn frame(&self) -> u8 {
-        self.loading.map(|l| l.spinner.frame()).unwrap_or(0)
+        self.loading
+            .map(|l| l.spinner.frame())
+            .unwrap_or(self.animation_frame)
     }
 }
 
@@ -226,7 +234,7 @@ impl StatefulWidget for ChatWidget<'_> {
             let items: Vec<ListItem> = filtered
                 .iter()
                 .map(|msg| {
-                    let lines = message_lines(msg, content.width, max_lines, needle);
+                    let lines = message_lines(msg, content.width, max_lines, needle, self.frame());
                     item_heights.push(lines.len());
                     total_lines += lines.len();
                     ListItem::new(lines)
@@ -372,6 +380,7 @@ fn message_lines(
     width: u16,
     max_lines: Option<usize>,
     needle: Option<&str>,
+    animation_frame: u8,
 ) -> Vec<Line<'static>> {
     let tag = message.chat_id.tag();
     let sender = if message.from_me {
@@ -419,11 +428,19 @@ fn message_lines(
     }
 
     let status_suffix = if message.failed {
-        " ⚠ failed"
+        if message.media.is_some() {
+            String::from(" ⚠ upload failed")
+        } else {
+            String::from(" ⚠ failed")
+        }
     } else if message.pending {
-        " …"
+        if message.media.is_some() {
+            format!(" … uploading {}", spinner_symbol(animation_frame))
+        } else {
+            String::from(" …")
+        }
     } else {
-        ""
+        String::new()
     };
 
     let head = format!(
@@ -478,7 +495,10 @@ fn message_lines(
                     lines
                 }
                 None => vec![Line::from(vec![Span::styled(
-                    format!("{}, click to show", media.kind.label()),
+                    match (message.pending, media.file_name.as_deref()) {
+                        (true, Some(name)) => format!("{}: {name}", media.kind.label()),
+                        _ => format!("{}, click to show", media.kind.label()),
+                    },
                     style.add_modifier(Modifier::ITALIC),
                 )])],
             }
@@ -709,6 +729,7 @@ mod tests {
             None,
             None,
             None,
+            0,
         )
         .render(PANE, &mut buf, &mut state);
 
@@ -771,7 +792,7 @@ mod tests {
 
     #[test]
     fn message_lines_splits_on_newlines() {
-        let lines = message_lines(&message("first\nsecond\nthird"), 80, None, None);
+        let lines = message_lines(&message("first\nsecond\nthird"), 80, None, None, 0);
         assert_eq!(lines.len(), 3);
         assert!(lines[0].to_string().contains("Alice"));
         assert!(lines[0].to_string().contains("first"));
@@ -781,7 +802,7 @@ mod tests {
 
     #[test]
     fn message_lines_empty_text_keeps_header() {
-        let lines = message_lines(&message(""), 80, None, None);
+        let lines = message_lines(&message(""), 80, None, None, 0);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].to_string().contains("Alice"));
     }
@@ -789,7 +810,7 @@ mod tests {
     #[test]
     fn message_lines_media_with_caption_puts_label_on_its_own_line() {
         let msg = media_message(MediaKind::Image, Some("sunset over the lake"));
-        let lines = message_lines(&msg, 80, None, None);
+        let lines = message_lines(&msg, 80, None, None, 0);
         assert_eq!(lines.len(), 2, "media label line + caption line");
         let label_line = lines[0].to_string();
         assert!(
@@ -826,12 +847,31 @@ mod tests {
     }
 
     #[test]
+    fn pending_media_message_shows_the_filename_and_an_animated_uploading_label() {
+        let mut msg = media_message(MediaKind::Image, None);
+        msg.pending = true;
+        msg.media.as_mut().unwrap().file_name = Some("photo.png".into());
+
+        let lines = message_lines(&msg, 80, None, None, 1);
+
+        let first = lines[0].to_string();
+        assert!(
+            first.contains("uploading") && first.contains(spinner_symbol(1)),
+            "pending uploads get an animated label, got: {first}"
+        );
+        assert!(
+            first.contains("Image: photo.png"),
+            "the pending body names the file instead of saying click to show, got: {first}"
+        );
+    }
+
+    #[test]
     fn message_lines_media_caption_wraps_beneath_the_label() {
         let msg = media_message(
             MediaKind::Image,
             Some("a long caption that wraps across several lines at this narrow width"),
         );
-        let lines = message_lines(&msg, 20, None, None);
+        let lines = message_lines(&msg, 20, None, None, 0);
         assert!(
             lines.len() >= 3,
             "label line + wrapped caption lines, got {}",
@@ -847,7 +887,7 @@ mod tests {
     #[test]
     fn message_lines_media_without_caption_shows_italic_fallback() {
         let msg = media_message(MediaKind::Image, None);
-        let lines = message_lines(&msg, 80, None, None);
+        let lines = message_lines(&msg, 80, None, None, 0);
         assert_eq!(lines.len(), 1);
         let body = lines[0].spans.last().unwrap();
         assert_eq!(body.to_string(), "Image, click to show");
@@ -858,7 +898,7 @@ mod tests {
     #[test]
     fn message_lines_plain_text_is_unaffected_by_media_path() {
         let msg = message("hello, nothing special");
-        let lines = message_lines(&msg, 80, None, None);
+        let lines = message_lines(&msg, 80, None, None, 0);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].to_string().contains("hello, nothing special"));
         assert!(lines[0].spans.last().unwrap().style.add_modifier.is_empty());
@@ -867,7 +907,7 @@ mod tests {
     #[test]
     fn message_lines_word_wraps_long_text() {
         let msg = message("hello world this is a long line");
-        let lines = message_lines(&msg, 20, None, None);
+        let lines = message_lines(&msg, 20, None, None, 0);
         // Header "Alice 01-01 00:00" = 17 chars, text_avail = 20-2-17-2 = -1 → fallback
         // Should produce multiple lines
         assert!(lines.len() > 1);
@@ -876,7 +916,7 @@ mod tests {
     #[test]
     fn message_lines_adds_hint_when_truncated() {
         let msg = message("abcdefghijklmnopqrstuvwxyz0123456789");
-        let lines = message_lines(&msg, 10, None, None);
+        let lines = message_lines(&msg, 10, None, None, 0);
         let last = lines.last().unwrap().to_string();
         assert!(last.contains("Press Enter"));
     }
@@ -886,19 +926,20 @@ mod tests {
         // The scrollbar height is the exact Line count from message_lines; the
         // two must never disagree.
         let msg = message("hello");
-        assert_eq!(message_lines(&msg, 80, None, None).len(), 1);
+        assert_eq!(message_lines(&msg, 80, None, None, 0).len(), 1);
     }
 
     #[test]
     fn message_height_counts_reply_indicator_and_wrapped_lines() {
         let mut msg = message("some words that get soft-wrapped at this narrow width");
         msg.reply_to_id = Some("x".into());
-        let count = message_lines(&msg, 20, None, None).len();
+        let count = message_lines(&msg, 20, None, None, 0).len();
         let plain = message_lines(
             &message("some words that get soft-wrapped at this narrow width"),
             20,
             None,
             None,
+            0,
         )
         .len();
         assert_eq!(count, plain + 1, "reply indicator adds exactly one line");
@@ -907,7 +948,7 @@ mod tests {
     #[test]
     fn message_height_caps_at_max_lines_with_hint() {
         let msg = message("a\nb\nc\nd\ne\nf");
-        let lines = message_lines(&msg, 80, Some(5), None);
+        let lines = message_lines(&msg, 80, Some(5), None, 0);
         assert_eq!(lines.len(), 6, "5 content lines + the hint line");
         assert!(lines.last().unwrap().to_string().contains("Press Enter"));
     }
@@ -976,7 +1017,7 @@ mod tests {
 
     #[test]
     fn message_lines_highlights_needle_occurrences_in_body() {
-        let lines = message_lines(&message("say hello there"), 80, None, Some("hello"));
+        let lines = message_lines(&message("say hello there"), 80, None, Some("hello"), 0);
         let highlighted = lines[0]
             .spans
             .iter()

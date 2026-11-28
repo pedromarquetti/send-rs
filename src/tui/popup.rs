@@ -147,11 +147,16 @@ impl Default for PopupKind {
 #[derive(Default)]
 pub struct PopUp {
     msgr_tag: &'static str,
+    /// Shared animation frame, used by the pending-upload indicator.
+    animation_frame: u8,
 }
 
 impl PopUp {
-    pub fn new(msgr_tag: &'static str) -> Self {
-        Self { msgr_tag }
+    pub fn new(msgr_tag: &'static str, animation_frame: u8) -> Self {
+        Self {
+            msgr_tag,
+            animation_frame,
+        }
     }
 
     pub fn handle_data_render(
@@ -262,9 +267,13 @@ impl StatefulWidget for &mut PopUp {
 
                 let mut content_lines: Vec<Line> = Vec::new();
                 let status = if msg.failed {
-                    " ⚠ failed"
+                    if msg.media.is_some() {
+                        " ⚠ upload failed"
+                    } else {
+                        " ⚠ failed"
+                    }
                 } else if msg.pending {
-                    " … sending"
+                    " … uploading"
                 } else {
                     ""
                 };
@@ -279,7 +288,12 @@ impl StatefulWidget for &mut PopUp {
                 )));
 
                 if let Some(media) = &msg.media {
-                    let media_label = format!("  {}: click to show", media.kind.label());
+                    let file_name = media.file_name.as_deref().unwrap_or("media");
+                    let media_label = if msg.pending || msg.failed {
+                        format!("  {}: {file_name}", media.kind.label())
+                    } else {
+                        format!("  {}: click to show", media.kind.label())
+                    };
 
                     content_lines.push(Line::from(Span::styled(
                         media_label,
@@ -288,8 +302,19 @@ impl StatefulWidget for &mut PopUp {
                             .add_modifier(Modifier::BOLD),
                     )));
 
+                    let media_note = if msg.failed {
+                        String::from("  Upload failed")
+                    } else if msg.pending {
+                        format!(
+                            "  Media being sent {}",
+                            crate::tui::loading::spinner_symbol(self.animation_frame)
+                        )
+                    } else {
+                        String::from("  Terminal media preview is not implemented yet ")
+                    };
+
                     content_lines.push(Line::from(Span::styled(
-                        "  Terminal media preview is not implemented yet ",
+                        media_note,
                         Style::default()
                             .fg(Color::DarkGray)
                             .add_modifier(Modifier::ITALIC),

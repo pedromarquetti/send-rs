@@ -11,6 +11,7 @@ use ratatui::layout::{Constraint, Layout};
 use ratatui::widgets::{StatefulWidget, Widget};
 use ratatui::{DefaultTerminal, Frame};
 use ratatui_image::picker::{Picker, ProtocolType};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -38,7 +39,7 @@ use crate::tui::player::{
 pub use crate::tui::player::{PlayKey, PlayTrack};
 use crate::tui::popup::{AudioPopup, ConfirmAction, ImagePopup, PopupKind, VideoPopup};
 use crate::tui::settings::Settings;
-use crate::tui::state::{AppState, Focus, MediaAction, Mode, Screen};
+use crate::tui::state::{AppState, Focus, MediaAction, Mode, RetryDraft, Screen};
 use crate::tui::status_bar::StatusBarWidget;
 
 mod chat;
@@ -58,6 +59,13 @@ enum UiEvent {
     /// One paste from either source: terminal bracketed paste or the
     /// paste-media key's clipboard probe. Handled by `AppState::handle_paste`.
     Paste(PasteInput),
+    /// Result of a background media upload. The draft travels back so a failed
+    /// send can be retried from its failed message without a second copy.
+    MediaSendFinished {
+        local_id: MessageId,
+        draft: RetryDraft,
+        result: Result<backend::Message, BackendError>,
+    },
     WindowFocused(bool),
     Shutdown,
     Backend(Provider, BackendEvent),
@@ -401,6 +409,12 @@ async fn run_app(
     let mut status_clock = tokio::time::interval(Duration::from_secs(1));
     status_clock.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
+    // Drives spinners (pending media uploads, chat-list loading) while one is
+    // visible. The guard keeps the loop from redrawing ten times a second when
+    // nothing is animating.
+    let mut animation_interval = tokio::time::interval(Duration::from_millis(100));
+    animation_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
     loop {
         terminal.draw(|frame| app.draw(frame))?;
 
@@ -411,6 +425,9 @@ async fn run_app(
             // reconnect hint re-render without needing an input or a backend
             // event to drive the redraw.
             _ = status_clock.tick() => {}
+
+            _ = animation_interval.tick(),
+                if !app.uploads.is_empty() || app.state.loading.is_some() => {}
 
             _ = chat_poll_interval.tick() => {
                 let chat_id = match app.state.chat_state.open_chat.as_ref() {
@@ -647,6 +664,24 @@ async fn run_app(
                         app.handle_playback_state(playback);
                     }
                     UiEvent::Paste(input) => app.state.handle_paste(input),
+                    UiEvent::MediaSendFinished {
+                        local_id,
+                        draft,
+                        result,
+                    } => {
+                        app.uploads.remove(&local_id);
+
+                        // A popup showing the optimistic message would keep
+                        // rendering a stale "uploading" body; close it.
+                        if matches!(
+                            app.state.pop_up.as_ref().map(|p| &p.popup_type),
+                            Some(PopupKind::Message(msg)) if msg.message_id == local_id
+                        ) {
+                            app.state.dismiss_popup();
+                        }
+
+                        app.state.finish_media_send(local_id, draft, result);
+                    }
                     UiEvent::Resize=>{}
                 }
                 if !app.state.running {
@@ -700,10 +735,7 @@ fn spawn_terminal_reader(tx: mpsc::UnboundedSender<UiEvent>, record_key: KeyEven
                     };
                 }
                 Ok(Event::Paste(text)) => {
-                    if tx
-                        .send(UiEvent::Paste(PasteInput::Terminal(text)))
-                        .is_err()
-                    {
+                    if tx.send(UiEvent::Paste(PasteInput::Terminal(text))).is_err() {
                         break;
                     }
                 }
@@ -733,6 +765,9 @@ struct App {
     notifier: Notifier,
     tx: mpsc::UnboundedSender<UiEvent>,
     chat_load_task: Option<tokio::task::JoinHandle<()>>,
+    /// In-flight media uploads, keyed by the optimistic message id. Cancelling
+    /// aborts the task, which drops the send future and its network request.
+    uploads: HashMap<MessageId, tokio::task::JoinHandle<()>>,
 }
 
 impl App {
@@ -777,6 +812,7 @@ impl App {
             notifier,
             tx,
             chat_load_task: None,
+            uploads: HashMap::new(),
         }
     }
 
@@ -811,6 +847,34 @@ impl App {
             task.abort();
         }
         self.state.cancel_chat_load();
+    }
+
+    /// Run a media send in the background. The optimistic message is already in
+    /// the chat; the task reports back through `UiEvent::MediaSendFinished`.
+    fn spawn_upload(&mut self, local_id: MessageId, draft: RetryDraft) {
+        let Some(messenger) = self.state.chat_owner(&draft.chat).cloned() else {
+            self.state.finish_media_send(
+                local_id,
+                draft,
+                Err(BackendError::Other("no messenger for this chat".into())),
+            );
+            return;
+        };
+
+        let tx = self.tx.clone();
+        let id = local_id.clone();
+        let handle = tokio::spawn(async move {
+            let result = messenger
+                .send(&draft.chat, &draft.msg, draft.message_id.clone())
+                .await;
+            let _ = tx.send(UiEvent::MediaSendFinished {
+                local_id: id,
+                draft,
+                result,
+            });
+        });
+
+        self.uploads.insert(local_id, handle);
     }
 
     /// Probe the clipboard for the open chat. The read runs off the UI thread
@@ -1371,8 +1435,11 @@ impl App {
                 _ => false,
             };
 
-            if is_record_key && finish_take {
-                self.state.finish_recording().await;
+            if is_record_key
+                && finish_take
+                && let Some((local_id, draft)) = self.state.finish_recording().await
+            {
+                self.spawn_upload(local_id, draft);
             }
 
             return;
@@ -1686,6 +1753,14 @@ impl App {
                     // Offer actions appropriate to the message's state.
                     msg.msg_actions = available_message_actions(&msg);
 
+                    // A pending or failed upload has no bytes to fetch; always
+                    // use the plain message popup so the user can cancel or
+                    // retry it.
+                    if msg.pending || msg.failed {
+                        self.state.create_popup(PopupKind::Message(msg));
+                        return;
+                    }
+
                     match msg.media.as_ref().map(|m| m.kind.clone()) {
                         Some(MediaKind::Image) => self.open_image_popup(msg),
                         Some(MediaKind::Audio { .. }) => self.open_audio_popup(msg),
@@ -1887,13 +1962,32 @@ impl App {
                     self.state.edit_message(&msg_id);
                 }
                 MessageAction::Delete => {
-                    self.state.create_question(
-                        "Do you really want to delete this message?",
-                        ConfirmAction::DeleteMessage(msg_id),
-                    );
+                    // A pending or failed upload is local-only: Delete cancels
+                    // it or discards the failed bubble instead of asking the
+                    // provider to delete a message it never received.
+                    let local_upload = self
+                        .state
+                        .chat_state
+                        .find_message(&msg_id)
+                        .is_some_and(|message| message.pending || message.failed);
+
+                    if local_upload {
+                        if let Some(handle) = self.uploads.remove(&msg_id) {
+                            handle.abort();
+                        }
+                        self.state.failed_uploads.remove(&msg_id);
+                        self.state.chat_state.remove_message(&msg_id);
+                    } else {
+                        self.state.create_question(
+                            "Do you really want to delete this message?",
+                            ConfirmAction::DeleteMessage(msg_id),
+                        );
+                    }
                 }
                 MessageAction::Retry => {
-                    let _ = msg_id;
+                    if let Some(draft) = self.state.begin_retry(&msg_id) {
+                        self.spawn_upload(msg_id, draft);
+                    }
                 }
                 MessageAction::Copy => {
                     let Some(message) = self.state.chat_state.find_message(&msg_id).cloned() else {
@@ -1953,7 +2047,9 @@ impl App {
         match action {
             ConfirmAction::DeleteMessage(id) => self.state.delete_message(&id).await,
             ConfirmAction::SendMedia { chat, outgoing, .. } => {
-                self.state.send_confirmed_media(chat, outgoing).await;
+                if let Some((local_id, draft)) = self.state.begin_media_send(chat, outgoing) {
+                    self.spawn_upload(local_id, draft);
+                }
             }
         }
     }
@@ -1962,6 +2058,7 @@ impl App {
         if let Some(loading) = &mut self.state.loading {
             loading.spinner.tick();
         }
+        self.state.animation.tick();
 
         match self.state.screen {
             Screen::Main => self.draw_main(frame),
@@ -2039,7 +2136,7 @@ impl App {
 
             popup_state.focused = focused;
 
-            popup::PopUp::new(tag.unwrap_or("")).render(
+            popup::PopUp::new(tag.unwrap_or(""), self.state.animation.frame()).render(
                 frame.area(),
                 frame.buffer_mut(),
                 popup_state,
@@ -2118,6 +2215,7 @@ impl App {
             message_needle,
             self.state.loading.as_ref(),
             recording,
+            self.state.animation.frame(),
         )
         .render(
             horizontal[1],
@@ -2404,11 +2502,28 @@ mod tests {
     }
 
     /// An app with a real (mock-backed) Telegram chat open and Write focused, so
-    /// confirmed sends have a messenger to reach. The receiver keeps the mock's
-    /// event channel open so its send can broadcast the echo.
-    async fn app_with_open_telegram_chat() -> (App, tokio::sync::broadcast::Receiver<BackendEvent>)
-    {
-        let mut app = test_app().await;
+    /// confirmed sends have a messenger to reach. Uses `MessengerKind::Mock`
+    /// because the background upload clones the messenger, and `Stub` is not
+    /// cloneable. The UI receiver exposes the upload result to tests that need
+    /// to apply it.
+    async fn app_with_open_telegram_chat() -> (
+        App,
+        tokio::sync::broadcast::Receiver<BackendEvent>,
+        mpsc::UnboundedReceiver<UiEvent>,
+    ) {
+        let config = Config::default();
+        let keymap = config.keys.parse().unwrap();
+        let mock = MockMessenger::new("Telegram");
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut app = App::new(
+            config,
+            keymap,
+            vec![MessengerKind::Mock(Provider::Telegram, mock)],
+            false,
+            ratatui_image::picker::Picker::halfblocks(),
+            tx,
+        )
+        .await;
         let keep_alive = app.state.messengers[0].subscribe();
         let chat = telegram_chat();
         app.state.chat_state.chats = vec![chat.clone()];
@@ -2419,7 +2534,7 @@ mod tests {
             has_more_history: false,
         });
         app.state.focus = Focus::Write;
-        (app, keep_alive)
+        (app, keep_alive, rx)
     }
 
     fn pasted_media() -> OutboundMessage {
@@ -2428,6 +2543,22 @@ mod tests {
             data: Arc::from(&b"fake png"[..]),
             file_name: "clipboard-image.png".into(),
             caption: None,
+        }
+    }
+
+    /// Apply a background upload result the way the event loop does, without
+    /// running the loop.
+    fn apply_media_send(app: &mut App, event: UiEvent) {
+        match event {
+            UiEvent::MediaSendFinished {
+                local_id,
+                draft,
+                result,
+            } => {
+                app.uploads.remove(&local_id);
+                app.state.finish_media_send(local_id, draft, result);
+            }
+            _ => panic!("expected a media send result"),
         }
     }
 
@@ -2510,7 +2641,7 @@ mod tests {
 
     #[tokio::test]
     async fn send_media_question_is_not_confused_with_the_selected_message() {
-        let (mut app, _keep_alive) = app_with_open_telegram_chat().await;
+        let (mut app, _keep_alive, _ui_rx) = app_with_open_telegram_chat().await;
         app.state.chat_state.open_chat.as_mut().unwrap().history = vec![
             outgoing_message("local-a", "first"),
             outgoing_message("local-b", "second"),
@@ -2551,7 +2682,7 @@ mod tests {
 
     #[tokio::test]
     async fn confirming_pasted_media_sends_it_and_keeps_the_write_draft() {
-        let (mut app, _keep_alive) = app_with_open_telegram_chat().await;
+        let (mut app, _keep_alive, mut ui_rx) = app_with_open_telegram_chat().await;
         app.state.write.insert_str("unrelated draft");
 
         app.state.create_question(
@@ -2566,6 +2697,8 @@ mod tests {
         app.handle_popup_key(KeyEvent::from(KeyCode::Char('1')))
             .await;
 
+        // The upload is a background task: an optimistic bubble is appended
+        // immediately and the Write draft is untouched.
         assert!(
             app.state.pop_up.is_none(),
             "unexpected popup: {:?}",
@@ -2573,9 +2706,30 @@ mod tests {
         );
         assert_eq!(app.state.write.lines().join("\n"), "unrelated draft");
 
+        {
+            let history = &app.state.chat_state.open_chat.as_ref().unwrap().history;
+            assert_eq!(history.len(), 1);
+            assert!(history[0].pending, "the bubble must start as pending");
+            assert!(
+                history[0].message_id.0.starts_with("local-upload-"),
+                "got {}",
+                history[0].message_id
+            );
+        }
+
+        // Deliver the task result the way the event loop does.
+        let event = tokio::time::timeout(Duration::from_secs(2), ui_rx.recv())
+            .await
+            .expect("upload task should finish")
+            .expect("ui channel stays open");
+        apply_media_send(&mut app, event);
+
+        assert_eq!(app.state.write.lines().join("\n"), "unrelated draft");
+
         let history = &app.state.chat_state.open_chat.as_ref().unwrap().history;
         assert_eq!(history.len(), 1);
         let sent = &history[0];
+        assert!(!sent.pending);
         assert!(sent.from_me);
         let media = sent.media.as_ref().expect("media echo");
         assert_eq!(media.kind, MediaKind::Image);
@@ -2584,8 +2738,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelling_a_pending_upload_removes_its_bubble_and_aborts_the_task() {
+        let (mut app, _keep_alive, mut ui_rx) = app_with_open_telegram_chat().await;
+
+        app.state.create_question(
+            "Do you want to send clipboard-image.png?",
+            ConfirmAction::SendMedia {
+                chat: ChatId::Telegram(101),
+                outgoing: pasted_media(),
+                fallback_text: None,
+            },
+        );
+        app.handle_popup_key(KeyEvent::from(KeyCode::Char('1')))
+            .await;
+
+        let local_id = {
+            let history = &app.state.chat_state.open_chat.as_ref().unwrap().history;
+            assert_eq!(history.len(), 1);
+            assert!(history[0].pending);
+            history[0].message_id.clone()
+        };
+        assert!(app.uploads.contains_key(&local_id));
+
+        // Select the pending message: it opens the plain Message popup offering
+        // the cancel action.
+        app.state.focus = Focus::Chat;
+        app.state.chat_state.message_list_state.select(Some(0));
+        let select = app.state.keymap.select;
+        app.handle_main_key(select).await;
+
+        match app.state.pop_up.as_ref().map(|p| &p.popup_type) {
+            Some(PopupKind::Message(msg)) => {
+                assert!(msg.pending);
+                assert_eq!(msg.msg_actions, vec![MessageAction::Delete]);
+            }
+            _ => panic!("a pending upload must open the Message popup"),
+        }
+
+        app.handle_popup_key(KeyEvent::from(KeyCode::Char('1')))
+            .await;
+
+        assert!(app.state.pop_up.is_none());
+        assert!(app.uploads.is_empty(), "cancel aborts the upload task");
+        assert!(app.state.chat_state.find_message(&local_id).is_none());
+        assert!(
+            app.state.failed_uploads.is_empty(),
+            "a cancelled upload has nothing to retry"
+        );
+
+        // The aborted task must not report a result afterwards.
+        tokio::task::yield_now().await;
+        assert!(
+            ui_rx.try_recv().is_err(),
+            "an aborted upload must stay silent"
+        );
+    }
+
+    #[tokio::test]
     async fn declining_a_path_text_paste_restores_it_and_esc_discards_it() {
-        let (mut app, _keep_alive) = app_with_open_telegram_chat().await;
+        let (mut app, _keep_alive, _ui_rx) = app_with_open_telegram_chat().await;
         app.state.write.insert_str("draft ");
 
         let path_question = || ConfirmAction::SendMedia {
@@ -2628,7 +2839,7 @@ mod tests {
 
     #[tokio::test]
     async fn declining_clipboard_media_does_not_insert_or_send() {
-        let (mut app, _keep_alive) = app_with_open_telegram_chat().await;
+        let (mut app, _keep_alive, _ui_rx) = app_with_open_telegram_chat().await;
         app.state.write.insert_str("draft");
 
         app.state.create_question(
@@ -2657,7 +2868,7 @@ mod tests {
 
     #[tokio::test]
     async fn confirming_media_for_a_chat_that_is_no_longer_open_aborts() {
-        let (mut app, _keep_alive) = app_with_open_telegram_chat().await;
+        let (mut app, _keep_alive, _ui_rx) = app_with_open_telegram_chat().await;
 
         app.state.create_question(
             "Do you want to send clipboard-image.png?",

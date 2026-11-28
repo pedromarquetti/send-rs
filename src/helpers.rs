@@ -26,8 +26,13 @@ pub fn now() -> i64 {
 }
 
 pub fn available_message_actions(message: &crate::backend::Message) -> Vec<MessageAction> {
-    if message.pending || message.failed {
-        return Vec::new();
+    // An optimistic upload can be cancelled while in flight and retried after
+    // it fails. It has no server-side actions yet.
+    if message.pending {
+        return vec![MessageAction::Delete];
+    }
+    if message.failed {
+        return vec![MessageAction::Retry, MessageAction::Delete];
     }
 
     let mut actions = Vec::with_capacity(4);
@@ -192,11 +197,17 @@ mod tests {
     }
 
     #[test]
-    fn pending_or_failed_messages_offer_no_actions() {
+    fn pending_and_failed_uploads_offer_cancel_and_retry() {
         let pending = sample_message(true, true, false);
         let failed = sample_message(false, false, true);
-        assert!(available_message_actions(&pending).is_empty());
-        assert!(available_message_actions(&failed).is_empty());
+        assert_eq!(
+            available_message_actions(&pending),
+            vec![MessageAction::Delete]
+        );
+        assert_eq!(
+            available_message_actions(&failed),
+            vec![MessageAction::Retry, MessageAction::Delete]
+        );
     }
 
     #[test]

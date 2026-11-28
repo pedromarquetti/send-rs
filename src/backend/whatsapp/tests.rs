@@ -2009,10 +2009,40 @@ fn outbound_image_message_maps_cdn_fields_and_context() {
     assert_eq!(im.file_sha256.as_deref(), Some(&[3u8; 32][..]));
     assert_eq!(im.file_length, Some(4096));
     assert_eq!(im.media_key_timestamp, Some(1_700_000_000));
+    assert_eq!(im.mimetype.as_deref(), Some("image/jpeg"));
     assert_eq!(im.caption.as_deref(), Some("caption"));
     assert_eq!(
         im.context_info.as_option().unwrap().stanza_id.as_deref(),
         Some("stanza-1")
+    );
+}
+
+#[test]
+fn outbound_image_mime_follows_the_file_extension() {
+    let png =
+        outbound_media_message(MediaKind::Image, sample_cdn(), "photo.png", None, None).unwrap();
+    assert_eq!(
+        png.image_message.as_option().unwrap().mimetype.as_deref(),
+        Some("image/png")
+    );
+
+    let webp =
+        outbound_media_message(MediaKind::Image, sample_cdn(), "photo.WEBP", None, None).unwrap();
+    assert_eq!(
+        webp.image_message.as_option().unwrap().mimetype.as_deref(),
+        Some("image/webp")
+    );
+
+    let unknown =
+        outbound_media_message(MediaKind::Image, sample_cdn(), "photo", None, None).unwrap();
+    assert_eq!(
+        unknown
+            .image_message
+            .as_option()
+            .unwrap()
+            .mimetype
+            .as_deref(),
+        Some("image/jpeg")
     );
 }
 
