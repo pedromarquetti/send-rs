@@ -188,6 +188,7 @@ play_pause = "space"
 seek_back = "<"
 seek_forward = ">"
 paste_media = "ctrl+v"
+copy = "yy"
 
 [providers.telegram]
 enabled = true
@@ -354,6 +355,7 @@ dormant (no connection, no QR). To exercise the offline-recovery path:
 | `Ctrl+c`    | -                | Quit app                                                                                                                                                                         |
 | `s`         | Normal mode      | open settings                                                                                                                                                                    |
 | `i`         | Chat             | Focus on 'write message'                                                                                                                                                         |
+| `yy`        | Chat             | Copy the selected message's text to the clipboard. The first `y` waits for the second; `Esc` cancels the sequence.                                                              |
 | `PgUp/PgDn` | Chat             | Page up / down on chat history (fixed, not configurable)                                                                                                                         |
 | `Enter`     | Write message    | Send message (configurable)                                                                                                                                                      |
 | `Alt+Enter` | Write message    | Insert newline. `Shift+Enter` also works but only on terminals that report modifier keys on Enter (kitty, foot, WezTerm, Alacritty; not GNOME Terminal or a plain TTY).          |

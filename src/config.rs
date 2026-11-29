@@ -137,11 +137,15 @@ pub struct KeymapConfig {
     /// box has focus. Text falls back to a normal paste. Rebind this if the
     /// terminal intercepts `Ctrl+V`.
     pub paste_media: String,
+    /// Copy the selected message's text. Multi-key bindings are written as a
+    /// repeated character, e.g. `"yy"` for pressing `y` twice.
+    pub copy: String,
 }
 
 impl Default for KeymapConfig {
     fn default() -> Self {
         Self {
+            copy: "yy".into(),
             scroll_up: "k".into(),
             scroll_to_top: "g".into(),
             search_text: "/".into(),
@@ -169,6 +173,7 @@ impl Default for KeymapConfig {
 impl KeymapConfig {
     pub fn parse(&self) -> Result<Keymap> {
         Ok(Keymap {
+            copy: parse_key_sequence(&self.copy)?,
             scroll_up: parse_key(&self.scroll_up)?,
             scroll_to_top: parse_key(&self.scroll_to_top)?,
             search_text: parse_key(&self.search_text)?,
@@ -226,6 +231,9 @@ pub struct Keymap {
     /// Probe the clipboard for an image or a single copied file while the Write
     /// box has focus, and offer to send it.
     pub paste_media: KeyEvent,
+    /// Copy the selected message's text. A multi-key binding (e.g. `yy`) is
+    /// stored as one event per press.
+    pub copy: Vec<KeyEvent>,
 }
 
 /// Tests must never read or write a real user's config. Under `#[cfg(test)]`
@@ -376,6 +384,30 @@ fn parse_key(spec: &str) -> Result<KeyEvent> {
     Ok(KeyEvent::new(code, modifiers))
 }
 
+/// Parse a binding that may be a multi-key sequence.
+///
+/// A regular key spec (`y`, `ctrl+y`, `enter`) parses through [`parse_key`] and
+/// becomes a one-event sequence. A binding written as the same character
+/// repeated (`yy`, `dd`) becomes one event per press. Anything else is an
+/// error, so a typo cannot silently turn into a long key sequence.
+fn parse_key_sequence(spec: &str) -> Result<Vec<KeyEvent>> {
+    let spec = spec.trim();
+    if let Ok(key) = parse_key(spec) {
+        return Ok(vec![key]);
+    }
+
+    let mut chars = spec.chars();
+    let Some(first) = chars.next() else {
+        bail!("empty key spec '{spec}'");
+    };
+    if !first.is_ascii() || chars.any(|c| c != first) {
+        bail!("unsupported key sequence '{spec}'");
+    }
+
+    let key = parse_key(&first.to_string())?;
+    Ok(vec![key; spec.chars().count()])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,6 +459,43 @@ mod tests {
             keymap.paste_media,
             KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)
         );
+        assert_eq!(
+            keymap.copy,
+            vec![KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE); 2]
+        );
+    }
+
+    #[test]
+    fn key_sequences_parse_as_repeated_presses() {
+        let yy = parse_key_sequence("yy").unwrap();
+        assert_eq!(
+            yy,
+            vec![KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE); 2]
+        );
+
+        let dd = parse_key_sequence("dd").unwrap();
+        assert_eq!(
+            dd,
+            vec![KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE); 2]
+        );
+
+        // A normal binding is a one-event sequence.
+        assert_eq!(
+            parse_key_sequence("y").unwrap(),
+            vec![KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)]
+        );
+        assert_eq!(
+            parse_key_sequence("ctrl+y").unwrap(),
+            vec![KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL)]
+        );
+    }
+
+    #[test]
+    fn invalid_key_sequences_are_rejected() {
+        // Not a repeated character: must not become a six-key sequence.
+        assert!(parse_key_sequence("banana").is_err());
+        assert!(parse_key_sequence("f13").is_err());
+        assert!(parse_key_sequence("").is_err());
     }
 
     #[test]
@@ -452,6 +521,7 @@ mod tests {
         assert!(back.providers.telegram.enabled);
         assert!(!back.providers.whatsapp);
         assert_eq!(back.keys.send, "enter");
+        assert_eq!(back.keys.copy, "yy");
         assert_eq!(back.max_write_lines, 3);
     }
 

@@ -768,6 +768,8 @@ struct App {
     /// In-flight media uploads, keyed by the optimistic message id. Cancelling
     /// aborts the task, which drops the send future and its network request.
     uploads: HashMap<MessageId, tokio::task::JoinHandle<()>>,
+    /// Pressed keys of an in-progress multi-key binding. Empty when no prefix is armed.
+    key_sequence: Vec<KeyEvent>,
 }
 
 impl App {
@@ -813,6 +815,7 @@ impl App {
             tx,
             chat_load_task: None,
             uploads: HashMap::new(),
+            key_sequence: Vec::new(),
         }
     }
 
@@ -1364,6 +1367,27 @@ impl App {
         }
     }
 
+    /// Copy a message's text to the clipboard. Shared by the message popup's
+    /// Copy action and the multi-key `copy` binding (`yy` by default).
+    fn copy_message(&mut self, id: &MessageId) {
+        if self.state.chat_state.open_chat.is_none() {
+            return;
+        }
+        let Some(message) = self.state.chat_state.find_message(id).cloned() else {
+            return;
+        };
+
+        match self.state.copy_to_clipboard(message.text) {
+            Ok(()) => self
+                .state
+                .create_popup(PopupKind::Info(String::from("Copied to clipboard!"))),
+            Err(err) => {
+                debug!("error copying to clipboard {err}");
+                self.state.create_popup(PopupKind::Error(format!("{err}")));
+            }
+        }
+    }
+
     async fn shutdown(&mut self) {
         self.cancel_chat_load();
         self.player.stop();
@@ -1409,6 +1433,14 @@ impl App {
         // Keep the input mode in sync with which pane is focused, so
         // app-level bindings can be gated on whether a text box has focus.
         self.state.update_mode();
+
+        // Ignore combined keymaps on some screens
+        if self.state.pop_up.is_some()
+            || self.state.screen == Screen::Login
+            || self.state.screen == Screen::Settings
+        {
+            self.key_sequence.clear();
+        }
 
         // Push-to-talk owns the keyboard while recording: key-up sends, and on
         // terminals that report no event types a deliberate second press sends
@@ -1520,6 +1552,51 @@ impl App {
 
         let record_key = km.record_voice;
         let is_record_key = key.code == record_key.code && key.modifiers == record_key.modifiers;
+
+        // list of main key sequence KeyEvents. Add here to properly handle future pushing
+        // of keys.
+        if key.code.is_char('y') && self.key_sequence.len() == 0 {
+            self.key_sequence.push(key);
+            return;
+        }
+
+        // Multi-key bindings: the first press only arms a prefix. The next Press
+        // completes it or aborts it; Esc cancels it outright. A mismatch still
+        // reaches the normal handling below, so `y` followed by `j` scrolls
+        // instead of being swallowed.
+        let sequence_active = !insert && !searching && !self.key_sequence.is_empty();
+
+        debug!(
+            "sequence active {sequence_active} with key_seq {:?}",
+            self.key_sequence
+        );
+
+        if sequence_active {
+            if key.kind != KeyEventKind::Press {
+                // The release of the first key must not disarm the prefix.
+                return;
+            } else if key == km.dismiss {
+                self.key_sequence.clear();
+                return;
+            } else {
+                self.key_sequence.push(key);
+                debug!("self.key_seq {:?} km.copy {:?}", self.key_sequence, km.copy);
+                if self.key_sequence.len() > 1 && km.copy == self.key_sequence {
+                    let complete = self.key_sequence.len() == km.copy.len();
+                    self.key_sequence.clear();
+                    if complete && let Some(message) = self.state.chat_state.selected_message() {
+                        let id = message.message_id.clone();
+                        self.copy_message(&id);
+                    }
+                    return;
+                } else {
+                    // No match, clearing
+                    self.key_sequence.clear();
+                }
+            }
+        } else {
+            self.key_sequence.clear();
+        }
 
         // Esc while a flood-wait countdown is active cancels the in-flight
         // refresh and defers it to the next chat-list sync tick, instead of
@@ -1989,18 +2066,7 @@ impl App {
                         self.spawn_upload(msg_id, draft);
                     }
                 }
-                MessageAction::Copy => {
-                    let Some(message) = self.state.chat_state.find_message(&msg_id).cloned() else {
-                        return;
-                    };
-
-                    if let Err(err) = self.state.copy_to_clipboard(message.text) {
-                        debug!("error copying to clipboard {err}");
-                        self.state.create_popup(PopupKind::Error(format!("{err}")));
-                    }
-                    self.state
-                        .create_popup(PopupKind::Info(String::from("Copied to clipboard!")));
-                }
+                MessageAction::Copy => self.copy_message(&msg_id),
             }
         }
     }
@@ -3872,6 +3938,103 @@ mod tests {
         assert!(
             app.state.pop_up.is_none(),
             "Num Lock state must not block popup Esc dismissal"
+        );
+    }
+
+    #[tokio::test]
+    async fn single_copy_key_only_arms_the_sequence() {
+        let mut app = app_with_outgoing_messages().await;
+        app.state.chat_state.message_list_state.select(Some(0));
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('y'))).await;
+
+        assert_eq!(app.key_sequence.len(), 1, "the first y arms the prefix");
+        assert!(app.state.pop_up.is_none(), "a lone y must not copy");
+    }
+
+    #[tokio::test]
+    async fn double_copy_key_copies_the_selected_message() {
+        let mut app = app_with_outgoing_messages().await;
+        app.state.chat_state.message_list_state.select(Some(0));
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('y'))).await;
+        app.handle_key(KeyEvent::from(KeyCode::Char('y'))).await;
+
+        assert!(
+            app.key_sequence.is_empty(),
+            "a completed sequence must clear the prefix"
+        );
+        match app.state.pop_up.as_ref().map(|p| &p.popup_type) {
+            Some(PopupKind::Info(text)) => assert_eq!(text, "Copied to clipboard!"),
+            // Headless runs expose no clipboard provider; the error popup still
+            // proves the copy action ran.
+            Some(PopupKind::Error(_)) => {}
+            other => panic!("expected copy feedback, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mismatching_key_aborts_the_sequence_and_runs_normally() {
+        let mut app = app_with_outgoing_messages().await;
+        app.state.chat_state.message_list_state.select(Some(0));
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('y'))).await;
+        app.handle_key(KeyEvent::from(KeyCode::Char('j'))).await;
+
+        assert!(
+            app.key_sequence.is_empty(),
+            "a mismatch must clear the prefix"
+        );
+        assert_eq!(
+            app.state.chat_state.message_list_state.selected(),
+            Some(1),
+            "j must still scroll after aborting the sequence"
+        );
+        assert!(app.state.pop_up.is_none(), "no copy may run");
+    }
+
+    #[tokio::test]
+    async fn esc_dismisses_an_armed_sequence() {
+        let mut app = app_with_outgoing_messages().await;
+        app.state.chat_state.message_list_state.select(Some(0));
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('y'))).await;
+        app.handle_key(KeyEvent::from(KeyCode::Esc)).await;
+
+        assert!(app.key_sequence.is_empty(), "Esc must dismiss the prefix");
+        assert_eq!(
+            app.state.focus,
+            Focus::Chat,
+            "Esc only dismisses the prefix, it must not also cycle focus"
+        );
+        assert!(app.state.pop_up.is_none(), "no copy may run");
+    }
+
+    #[tokio::test]
+    async fn key_release_does_not_disarm_the_sequence() {
+        let mut app = app_with_outgoing_messages().await;
+        app.state.chat_state.message_list_state.select(Some(0));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
+            .await;
+        app.handle_key(KeyEvent::new_with_kind(
+            KeyCode::Char('y'),
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        ))
+        .await;
+
+        assert_eq!(
+            app.key_sequence.len(),
+            1,
+            "the release of the first y must not disarm the prefix"
+        );
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
+            .await;
+        assert!(
+            app.state.pop_up.is_some(),
+            "the next press must complete the sequence"
         );
     }
 
