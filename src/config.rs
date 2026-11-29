@@ -140,12 +140,21 @@ pub struct KeymapConfig {
     /// Copy the selected message's text. Multi-key bindings are written as a
     /// repeated character, e.g. `"yy"` for pressing `y` twice.
     pub copy: String,
+    /// Shortcut for changing (editing) messages (or chats, in the future - rename)
+    pub change: String,
+    /// Shortcut for deleting messages (Will be able to delete chats in the future)
+    pub delete: String,
+    /// shortcut for message reply
+    pub reply_msg: String,
 }
 
 impl Default for KeymapConfig {
     fn default() -> Self {
         Self {
             copy: "yy".into(),
+            delete: "dd".into(),
+            change: "cc".into(),
+            reply_msg: "rr".into(),
             scroll_up: "k".into(),
             scroll_to_top: "g".into(),
             search_text: "/".into(),
@@ -160,7 +169,7 @@ impl Default for KeymapConfig {
             scroll_to_bottom: "G".into(),
             send: "enter".into(),
             newline: "shift+enter".into(),
-            retry_connection: "r".into(),
+            retry_connection: "R".into(),
             play_pause: "space".into(),
             seek_back: "<".into(),
             seek_forward: ">".into(),
@@ -174,6 +183,9 @@ impl KeymapConfig {
     pub fn parse(&self) -> Result<Keymap> {
         Ok(Keymap {
             copy: parse_key_sequence(&self.copy)?,
+            change: parse_key_sequence(&self.change)?,
+            delete: parse_key_sequence(&self.delete)?,
+            reply_msg: parse_key_sequence(&self.reply_msg)?,
             scroll_up: parse_key(&self.scroll_up)?,
             scroll_to_top: parse_key(&self.scroll_to_top)?,
             search_text: parse_key(&self.search_text)?,
@@ -234,6 +246,12 @@ pub struct Keymap {
     /// Copy the selected message's text. A multi-key binding (e.g. `yy`) is
     /// stored as one event per press.
     pub copy: Vec<KeyEvent>,
+    /// Change (edit) the selected message (or chat, in the future), defaults to cc
+    pub change: Vec<KeyEvent>,
+    /// delete the selected message(or chat, in the future), defaults to dd
+    pub delete: Vec<KeyEvent>,
+    /// Replies to the selected message
+    pub reply_msg: Vec<KeyEvent>,
 }
 
 /// Tests must never read or write a real user's config. Under `#[cfg(test)]`
@@ -437,7 +455,7 @@ mod tests {
         );
         assert_eq!(
             keymap.retry_connection,
-            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE)
+            KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE)
         );
         assert_eq!(
             keymap.play_pause,
@@ -655,7 +673,7 @@ mod tests {
         let raw = "[keys]\nsearch_text = \"s\"\n";
         let config: Config = toml::from_str(raw).unwrap();
         assert_eq!(config.keys.search_text, "s");
-        assert_eq!(config.keys.retry_connection, "r");
+        assert_eq!(config.keys.retry_connection, "R");
         assert_eq!(config.keys.play_pause, "space");
         assert_eq!(config.keys.seek_back, "<");
         assert_eq!(config.keys.seek_forward, ">");

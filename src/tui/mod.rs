@@ -1555,7 +1555,13 @@ impl App {
 
         // list of main key sequence KeyEvents. Add here to properly handle future pushing
         // of keys.
-        if key.code.is_char('y') && self.key_sequence.len() == 0 {
+        if self.state.focus != Focus::Write
+            && self.key_sequence.len() == 0
+            && (key.code.is_char('y')
+                || key.code.is_char('d')
+                || key.code.is_char('c')
+                || key.code.is_char('r'))
+        {
             self.key_sequence.push(key);
             return;
         }
@@ -1580,14 +1586,36 @@ impl App {
                 return;
             } else {
                 self.key_sequence.push(key);
-                debug!("self.key_seq {:?} km.copy {:?}", self.key_sequence, km.copy);
                 if self.key_sequence.len() > 1 && km.copy == self.key_sequence {
-                    let complete = self.key_sequence.len() == km.copy.len();
-                    self.key_sequence.clear();
-                    if complete && let Some(message) = self.state.chat_state.selected_message() {
+                    if let Some(message) = self.state.chat_state.selected_message() {
                         let id = message.message_id.clone();
                         self.copy_message(&id);
                     }
+                    self.key_sequence.clear();
+                    return;
+                } else if self.key_sequence.len() > 1 && km.change == self.key_sequence {
+                    if let Some(message) = self.state.chat_state.selected_message() {
+                        let id = message.message_id.clone();
+                        self.state.edit_message(&id);
+                    }
+                    self.key_sequence.clear();
+                    return;
+                } else if self.key_sequence.len() > 1 && km.delete == self.key_sequence {
+                    if let Some(message) = self.state.chat_state.selected_message() {
+                        let id = message.message_id.clone();
+                        self.state.create_popup(PopupKind::Question {
+                            prompt: String::from("Delete message? "),
+                            action: ConfirmAction::DeleteMessage(id),
+                        });
+                    }
+                    self.key_sequence.clear();
+                    return;
+                } else if self.key_sequence.len() > 1 && km.reply_msg == self.key_sequence {
+                    if let Some(message) = self.state.chat_state.selected_message() {
+                        let id = message.message_id.clone();
+                        self.state.reply_to_message(&id);
+                    }
+                    self.key_sequence.clear();
                     return;
                 } else {
                     // No match, clearing
