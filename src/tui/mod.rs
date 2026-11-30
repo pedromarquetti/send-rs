@@ -1553,11 +1553,17 @@ impl App {
         let record_key = km.record_voice;
         let is_record_key = key.code == record_key.code && key.modifiers == record_key.modifiers;
 
+        if self.state.focus != Focus::Write && key == km.help {
+            self.state
+                .create_popup(PopupKind::Info(self.state.print_help()));
+            return;
+        }
+
         // list of main key sequence KeyEvents. Add here to properly handle future pushing
         // of keys.
         if self.state.focus != Focus::Write
             && !searching
-            && self.key_sequence.len() == 0
+            && self.key_sequence.is_empty()
             && (key.code.is_char('y')
                 || key.code.is_char('d')
                 || key.code.is_char('c')
@@ -2324,12 +2330,8 @@ impl App {
             .selected_chat()
             .map(|c| c.contact_name.clone());
 
-        StatusBarWidget::new(
-            name,
-            self.state.status_hint(),
-            self.state.build_key_str(),
-        )
-        .render(vertical[1], frame.buffer_mut());
+        StatusBarWidget::new(name, self.state.status_hint(), self.state.build_key_str())
+            .render(vertical[1], frame.buffer_mut());
 
         if let Some(open) = &self.state.chat_state.open_chat {
             debug!(

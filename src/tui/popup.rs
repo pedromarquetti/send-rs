@@ -161,6 +161,7 @@ impl PopUp {
 
     pub fn handle_data_render(
         &self,
+        scroll: u16,
         data: &String,
         area: Rect,
         buf: &mut Buffer,
@@ -186,7 +187,14 @@ impl PopUp {
                 }
             })
             .collect();
-        let paragraph = Paragraph::new(lines).block(block).style(text_style);
+
+        let total_lines = lines.len() as u16;
+
+        let scroll_idx = scroll.min(total_lines.saturating_sub(height));
+        let paragraph = Paragraph::new(lines)
+            .scroll((scroll_idx, 0))
+            .block(block)
+            .style(text_style);
         Clear.render(popup_area, buf);
         Widget::render(paragraph, popup_area, buf);
     }
@@ -242,21 +250,42 @@ impl StatefulWidget for &mut PopUp {
                 let block = Block::bordered()
                     .title(" Error ")
                     .border_style(Style::default().fg(Color::Red).bg(Color::Black));
-                self.handle_data_render(data, area, buf, block, text_style);
+                self.handle_data_render(
+                    state.scroll_idx as u16,
+                    data,
+                    area,
+                    buf,
+                    block,
+                    text_style,
+                );
             }
 
             PopupKind::Info(data) => {
                 let block = Block::bordered()
                     .title(" Info ")
                     .border_style(Style::default().fg(Color::LightBlue).bg(Color::Black));
-                self.handle_data_render(data, area, buf, block, text_style);
+                self.handle_data_render(
+                    state.scroll_idx as u16,
+                    data,
+                    area,
+                    buf,
+                    block,
+                    text_style,
+                );
             }
 
             PopupKind::Warn(data) => {
                 let block = Block::bordered()
                     .title(" Warning ")
                     .border_style(Style::default().fg(Color::Yellow).bg(Color::Black));
-                self.handle_data_render(data, area, buf, block, text_style);
+                self.handle_data_render(
+                    state.scroll_idx as u16,
+                    data,
+                    area,
+                    buf,
+                    block,
+                    text_style,
+                );
             }
 
             PopupKind::Message(msg) => {

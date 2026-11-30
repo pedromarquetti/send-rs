@@ -2256,6 +2256,42 @@ impl AppState {
         }
     }
 
+    pub fn print_help(&self) -> String {
+        let km = &self.config.keys;
+        let quick_actions = format!(
+            "reply -> {}\ndelete -> {}\nedit -> {}\n",
+            km.reply_msg, km.delete, km.change
+        );
+        let mut s = format!(
+            "Help Menu
+
+            Common Keys:
+            Quit -> {}
+            Up/Down -> {}/{}
+            Change Focus -> {}
+            Search -> {}
+            Select -> {}
+            \n",
+            km.quit, km.scroll_up, km.scroll_down, km.pane_next, km.search_text, km.select
+        );
+        match self.focus {
+            Focus::Write => s.push_str("Type Message\n"),
+            Focus::Popup => {
+                s.push_str("Select Options");
+            }
+            Focus::ChatList => {
+                s.push_str("ChatList shortcuts\n");
+                s.push_str(&format!("Jump to Write -> {}\n", km.focus_write));
+            }
+            Focus::Chat => {
+                s.push_str("Chat shortcuts\n");
+                s.push_str(&format!("Record audio -> {}\n", km.record_voice));
+                s.push_str(&quick_actions);
+            }
+        }
+        s
+    }
+
     pub fn build_key_str(&self) -> Option<String> {
         let km = &self.config.keys;
         let pane_change = format!("pane next:{}", km.pane_next);
@@ -2272,7 +2308,9 @@ impl AppState {
 
         match &self.focus {
             Focus::ChatList => Some(common + &select),
-            Focus::Chat => Some(common + &select + " ; " + &quick_actions),
+            Focus::Chat => Some(
+                common + &select + " ; " + &quick_actions + &format!("voice:{}", km.record_voice),
+            ),
             Focus::Popup => Some(quit + " ; " + &scroll + " ; " + "View options on popup"),
             Focus::Write => Some(quit + " Type Message! "),
         }

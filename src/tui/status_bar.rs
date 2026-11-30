@@ -1,7 +1,6 @@
 use ratatui::prelude::*;
 use ratatui::widgets::{Paragraph, Widget};
 
-
 pub struct StatusBarWidget {
     curr_chat: Option<String>,
     status: Option<String>,
@@ -27,11 +26,7 @@ impl Widget for StatusBarWidget {
     where
         Self: Sized,
     {
-        let hint = if let Some(hint) = self.keymap_hint {
-            hint
-        } else {
-            String::from("")
-        };
+        let hint = self.keymap_hint.unwrap_or_default();
 
         let mut spans: Vec<Span<'_>> = Vec::new();
         if let Some(chat) = &self.curr_chat {

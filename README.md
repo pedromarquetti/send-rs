@@ -190,6 +190,7 @@ seek_back = "<"
 seek_forward = ">"
 paste_media = "ctrl+v"
 copy = "yy"
+help = "?"
 change = "cc"
 delete = "dd"
 
@@ -351,6 +352,7 @@ dormant (no connection, no QR). To exercise the offline-recovery path:
 
 | Keys        | Pane / Mode      | Action                                                                                                                                                                           |
 | ----------- | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `?`         | -                | Show help menu                                                                                                                                                                   |
 | `j/k`       | -                | go up (k) or down (j)                                                                                                                                                            |
 | `Enter`     | Chat list        | select chat                                                                                                                                                                      |
 | `Tab`       | -                | Change pane focus (Chat list → Chat → Write)                                                                                                                                     |
@@ -359,8 +361,8 @@ dormant (no connection, no QR). To exercise the offline-recovery path:
 | `s`         | Normal mode      | open settings                                                                                                                                                                    |
 | `i`         | Chat             | Focus on 'write message'                                                                                                                                                         |
 | `yy`        | Chat             | Copy the selected message's text to the clipboard. The first `y` waits for the second; `Esc` cancels the sequence.                                                               |
-| `cc`        | Chat             | Edit the selected message (or chat, in the future). First `c` waits for the second; `Esc` cancels the sequence.                                                                                           |
-| `dd`        | Chat             | Delete the selected message (or chat, in the future). The first `d` waits for the second; `Esc` cancels the sequence.                                                                                     |
+| `cc`        | Chat             | Edit the selected message (or chat, in the future). First `c` waits for the second; `Esc` cancels the sequence.                                                                  |
+| `dd`        | Chat             | Delete the selected message (or chat, in the future). The first `d` waits for the second; `Esc` cancels the sequence.                                                            |
 | `PgUp/PgDn` | Chat             | Page up / down on chat history (fixed, not configurable)                                                                                                                         |
 | `Enter`     | Write message    | Send message (configurable)                                                                                                                                                      |
 | `Alt+Enter` | Write message    | Insert newline. `Shift+Enter` also works but only on terminals that report modifier keys on Enter (kitty, foot, WezTerm, Alacritty; not GNOME Terminal or a plain TTY).          |
