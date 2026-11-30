@@ -299,7 +299,7 @@ impl StatefulWidget for ChatWidget<'_> {
             let hint = if state.selected_chat().is_some() {
                 "Press Enter to open this chat"
             } else {
-                "No chat selected. j/k move, Enter open."
+                "No chat selected. Use move keys + select key to open a chat. ? to open the keymap menu"
             };
             let paragraph = Paragraph::new(Line::from(Span::styled(
                 hint,

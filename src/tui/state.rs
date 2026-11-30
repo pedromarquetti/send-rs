@@ -2255,6 +2255,28 @@ impl AppState {
             }
         }
     }
+
+    pub fn build_key_str(&self) -> Option<String> {
+        let km = &self.config.keys;
+        let pane_change = format!("pane next:{}", km.pane_next);
+        let search = format!("search:{}", km.search_text);
+        let quit = format!("quit:{}", km.quit);
+        let scroll = format!("up/down:{}/{}", km.scroll_up, km.scroll_down);
+        let select = format!("select:{}", km.select);
+        let quick_actions = format!(
+            "reply:{} ; delete:{} ; edit:{}",
+            km.reply_msg, km.delete, km.change
+        );
+        let common =
+            quit.clone() + " ; " + &pane_change + " ; " + &search + " ; " + &scroll + " ; ";
+
+        match &self.focus {
+            Focus::ChatList => Some(common + &select),
+            Focus::Chat => Some(common + &select + " ; " + &quick_actions),
+            Focus::Popup => Some(quit + " ; " + &scroll + " ; " + "View options on popup"),
+            Focus::Write => Some(quit + " Type Message! "),
+        }
+    }
 }
 
 impl AppState {

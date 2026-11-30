@@ -1,20 +1,23 @@
 use ratatui::prelude::*;
 use ratatui::widgets::{Paragraph, Widget};
 
-use crate::tui::state::Focus;
 
 pub struct StatusBarWidget {
     curr_chat: Option<String>,
-    focus: Focus,
     status: Option<String>,
+    keymap_hint: Option<String>,
 }
 
 impl StatusBarWidget {
-    pub fn new(curr_chat: Option<String>, focus: Focus, status: Option<String>) -> Self {
+    pub fn new(
+        curr_chat: Option<String>,
+        status: Option<String>,
+        keymap_hint: Option<String>,
+    ) -> Self {
         StatusBarWidget {
             curr_chat,
-            focus,
             status,
+            keymap_hint,
         }
     }
 }
@@ -24,19 +27,10 @@ impl Widget for StatusBarWidget {
     where
         Self: Sized,
     {
-        let hint = match self.focus {
-            // TODO: make these hints actually follow the user-defined keys! this is currently
-            // hardcoded
-            Focus::ChatList => {
-                "Ctrl+C quit; j/k move (up/down); Enter select chat; Tab switch focus; i select chat + write; s settings; "
-            }
-            Focus::Chat => {
-                "j/k scroll; G bottom; g Top; PgUp/PgDn page; i write; Tab switch focus; s settings; Ctrl+C quit"
-            }
-            Focus::Write => {
-                "Enter send; Alt+Enter newline; Esc back; Tab switch focus; Ctrl+C quit"
-            }
-            Focus::Popup => "Esc close popup; g scroll to top",
+        let hint = if let Some(hint) = self.keymap_hint {
+            hint
+        } else {
+            String::from("")
         };
 
         let mut spans: Vec<Span<'_>> = Vec::new();

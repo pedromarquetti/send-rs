@@ -1556,6 +1556,7 @@ impl App {
         // list of main key sequence KeyEvents. Add here to properly handle future pushing
         // of keys.
         if self.state.focus != Focus::Write
+            && !searching
             && self.key_sequence.len() == 0
             && (key.code.is_char('y')
                 || key.code.is_char('d')
@@ -2323,8 +2324,12 @@ impl App {
             .selected_chat()
             .map(|c| c.contact_name.clone());
 
-        StatusBarWidget::new(name, self.state.focus, self.state.status_hint())
-            .render(vertical[1], frame.buffer_mut());
+        StatusBarWidget::new(
+            name,
+            self.state.status_hint(),
+            self.state.build_key_str(),
+        )
+        .render(vertical[1], frame.buffer_mut());
 
         if let Some(open) = &self.state.chat_state.open_chat {
             debug!(
