@@ -829,6 +829,8 @@ pub(super) fn outbound_media_message(
 
     let caption = caption.map(str::to_string);
     let context_info = reply_ctx;
+    let gif_playback = matches!(&kind, MediaKind::Gif).then_some(true);
+    let is_animated = matches!(&kind, MediaKind::AnimatedSticker).then_some(true);
 
     let message = match kind {
         MediaKind::Image => WaMessage {
@@ -847,8 +849,26 @@ pub(super) fn outbound_media_message(
             }),
             ..Default::default()
         },
-        MediaKind::Video => WaMessage {
+        MediaKind::Video | MediaKind::Gif => WaMessage {
             video_message: MessageField::some(wa::message::VideoMessage {
+                url: Some(url),
+                direct_path: Some(direct_path),
+                media_key: Some(media_key.to_vec()),
+                file_enc_sha256: Some(file_enc_sha256.to_vec()),
+                file_sha256: Some(file_sha256.to_vec()),
+                file_length: Some(file_length),
+                media_key_timestamp: Some(media_key_timestamp),
+                streaming_sidecar,
+                gif_playback,
+                mimetype: Some("video/mp4".into()),
+                caption,
+                context_info: context_info.map(MessageField::some).unwrap_or_default(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        MediaKind::VideoNote => WaMessage {
+            ptv_message: MessageField::some(wa::message::VideoMessage {
                 url: Some(url),
                 direct_path: Some(direct_path),
                 media_key: Some(media_key.to_vec()),
@@ -904,7 +924,7 @@ pub(super) fn outbound_media_message(
             }),
             ..Default::default()
         },
-        MediaKind::Sticker => WaMessage {
+        MediaKind::Sticker | MediaKind::AnimatedSticker => WaMessage {
             sticker_message: MessageField::some(wa::message::StickerMessage {
                 url: Some(url),
                 direct_path: Some(direct_path),
@@ -912,6 +932,7 @@ pub(super) fn outbound_media_message(
                 mimetype: Some("image/webp".into()),
                 file_length: Some(file_length),
                 media_key_timestamp: Some(media_key_timestamp),
+                is_animated,
                 context_info: context_info.map(MessageField::some).unwrap_or_default(),
                 ..Default::default()
             }),

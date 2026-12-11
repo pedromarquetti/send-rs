@@ -2,6 +2,7 @@ use crate::backend::{MediaKind, MessageMedia};
 
 use whatsapp_rust::prelude::MessageExt;
 use whatsapp_rust::wacore::download::MediaType;
+use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::waproto::whatsapp::Message as WaMessage;
 
 /// CDN fields needed to re-download one media message's bytes on demand,
@@ -71,14 +72,37 @@ fn audio_media_ref(msg: &WaMessage) -> Option<MediaRef> {
     })
 }
 
-/// The persisted CDN reference for a video message, if it carries every field
-/// needed to download+decrypt it later. `VideoMessage` exposes the same five
-/// CDN fields as an image.
-fn video_media_ref(msg: &WaMessage) -> Option<MediaRef> {
-    let video = msg.get_base_message().video_message.as_option()?;
+/// Whether a video message is a silent looping GIF or an ordinary clip.
+fn video_kind(video: &wa::message::VideoMessage) -> MediaKind {
+    if video.gif_playback == Some(true) {
+        MediaKind::Gif
+    } else {
+        MediaKind::Video
+    }
+}
 
+/// Whether a sticker is animated (WebP animation, lottie, or video-backed).
+fn sticker_kind(sticker: &wa::message::StickerMessage) -> MediaKind {
+    let animated = sticker.is_animated == Some(true)
+        || sticker.is_lottie == Some(true)
+        || sticker
+            .mimetype
+            .as_deref()
+            .is_some_and(|mime| mime.starts_with("video/"));
+    if animated {
+        MediaKind::AnimatedSticker
+    } else {
+        MediaKind::Sticker
+    }
+}
+
+/// The persisted CDN reference for a video/PTV message, if it carries every
+/// field needed to download+decrypt it later. `VideoMessage` exposes the same
+/// five CDN fields as an image; `kind` preserves whether it was a clip, GIF or
+/// video note so the TUI can label and route it correctly.
+fn video_media_ref(video: &wa::message::VideoMessage, kind: MediaKind) -> Option<MediaRef> {
     Some(MediaRef {
-        kind: MediaKind::Video,
+        kind,
         direct_path: video.direct_path.as_ref()?.clone(),
         media_key: video.media_key.as_ref()?.clone(),
         file_sha256: video.file_sha256.as_ref()?.clone(),
@@ -87,12 +111,44 @@ fn video_media_ref(msg: &WaMessage) -> Option<MediaRef> {
     })
 }
 
-/// CDN reference for a message's on-demand media (image, video or audio),
-/// whichever it carries, or `None` when there is none or it is incomplete.
+/// The persisted CDN reference for a video message, if it carries every field
+/// needed to download+decrypt it later.
+fn video_message_ref(msg: &WaMessage) -> Option<MediaRef> {
+    let video = msg.get_base_message().video_message.as_option()?;
+    video_media_ref(video, video_kind(video))
+}
+
+/// The persisted CDN reference for a PTV (video note) message, if it carries
+/// every field needed to download+decrypt it later.
+fn ptv_media_ref(msg: &WaMessage) -> Option<MediaRef> {
+    let video = msg.get_base_message().ptv_message.as_option()?;
+    video_media_ref(video, MediaKind::VideoNote)
+}
+
+/// The persisted CDN reference for a sticker message, if it carries every field
+/// needed to download+decrypt it later.
+fn sticker_media_ref(msg: &WaMessage) -> Option<MediaRef> {
+    let sticker = msg.get_base_message().sticker_message.as_option()?;
+
+    Some(MediaRef {
+        kind: sticker_kind(sticker),
+        direct_path: sticker.direct_path.as_ref()?.clone(),
+        media_key: sticker.media_key.as_ref()?.clone(),
+        file_sha256: sticker.file_sha256.as_ref()?.clone(),
+        file_enc_sha256: sticker.file_enc_sha256.as_ref()?.clone(),
+        file_length: sticker.file_length?,
+    })
+}
+
+/// CDN reference for a message's on-demand media (image, video, PTV, audio or
+/// sticker), whichever it carries, or `None` when there is none or it is
+/// incomplete.
 pub(super) fn wa_media_ref(msg: &WaMessage) -> Option<MediaRef> {
     image_media_ref(msg)
-        .or_else(|| video_media_ref(msg))
+        .or_else(|| video_message_ref(msg))
+        .or_else(|| ptv_media_ref(msg))
         .or_else(|| audio_media_ref(msg))
+        .or_else(|| sticker_media_ref(msg))
 }
 
 /// The `MediaType` that decrypts a stored ref. The reference records which
@@ -101,8 +157,9 @@ pub(super) fn wa_media_ref(msg: &WaMessage) -> Option<MediaRef> {
 pub(super) fn ref_media_type(kind: &MediaKind) -> Option<MediaType> {
     match kind {
         MediaKind::Image => Some(MediaType::Image),
-        MediaKind::Video => Some(MediaType::Video),
+        MediaKind::Video | MediaKind::Gif | MediaKind::VideoNote => Some(MediaType::Video),
         MediaKind::Audio { .. } => Some(MediaType::Audio),
+        MediaKind::Sticker | MediaKind::AnimatedSticker => Some(MediaType::Sticker),
         _ => None,
     }
 }
@@ -112,8 +169,10 @@ pub(super) fn handle_wa_media(msg: &WaMessage) -> Option<MessageMedia> {
     let base = msg.get_base_message();
     let kind = if base.image_message.is_set() {
         MediaKind::Image
-    } else if base.video_message.is_set() {
-        MediaKind::Video
+    } else if let Some(video) = base.video_message.as_option() {
+        video_kind(video)
+    } else if base.ptv_message.is_set() {
+        MediaKind::VideoNote
     } else if let Some(audio) = base.audio_message.as_option() {
         // Voice notes/audio report their playback length; the TUI shows it
         // before the first decode.
@@ -122,8 +181,8 @@ pub(super) fn handle_wa_media(msg: &WaMessage) -> Option<MessageMedia> {
             is_voice: audio.ptt.unwrap_or(false),
             waveform: audio.waveform.clone(),
         }
-    } else if base.sticker_message.is_set() {
-        MediaKind::Sticker
+    } else if let Some(sticker) = base.sticker_message.as_option() {
+        sticker_kind(sticker)
     } else if base.document_message.is_set() {
         MediaKind::Document
     } else {

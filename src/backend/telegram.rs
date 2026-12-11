@@ -47,6 +47,19 @@ fn telegram_media_kind(msg: &message::Message) -> Option<MediaKind> {
         grammers_client::media::Media::Document(doc) => {
             let raw = &doc.raw;
 
+            // Round/portrait video messages (`tl::types::MessageMediaDocument`
+            // sets `round`); they are videos, but the TUI labels them as video
+            // notes. Check this before `video` so they never become `Video`.
+            if raw.round {
+                return Some(MediaKind::VideoNote);
+            }
+
+            // Telegram GIFs are MP4/WebM documents marked `Animated`; check
+            // before the generic video branch, which would swallow them.
+            if doc.is_animated() {
+                return Some(MediaKind::Gif);
+            }
+
             if raw.video {
                 return Some(MediaKind::Video);
             }
@@ -65,7 +78,19 @@ fn telegram_media_kind(msg: &message::Message) -> Option<MediaKind> {
             Some(MediaKind::Document)
         }
 
-        grammers_client::media::Media::Sticker(_) => Some(MediaKind::Sticker),
+        grammers_client::media::Media::Sticker(sticker) => {
+            let animated = sticker.is_animated()
+                || matches!(
+                    sticker.document.mime_type(),
+                    Some("video/webm" | "application/x-tgsticker")
+                );
+
+            Some(if animated {
+                MediaKind::AnimatedSticker
+            } else {
+                MediaKind::Sticker
+            })
+        }
         grammers_client::media::Media::Geo(_) => Some(MediaKind::Unsupported),
         grammers_client::media::Media::Dice(_) => Some(MediaKind::Unsupported),
         grammers_client::media::Media::Venue(_) => Some(MediaKind::Unsupported),
@@ -970,16 +995,25 @@ fn telegram_media_attribute(kind: MediaKind) -> Option<Attribute> {
             title: None,
             performer: None,
         }),
-        MediaKind::Video => Some(Attribute::Video {
+        MediaKind::Video | MediaKind::Gif => Some(Attribute::Video {
             round_message: false,
             supports_streaming: false,
             duration: Duration::ZERO,
             w: 0,
             h: 0,
         }),
-        MediaKind::Image | MediaKind::Document | MediaKind::Sticker | MediaKind::Unsupported => {
-            None
-        }
+        MediaKind::VideoNote => Some(Attribute::Video {
+            round_message: true,
+            supports_streaming: false,
+            duration: Duration::ZERO,
+            w: 0,
+            h: 0,
+        }),
+        MediaKind::Image
+        | MediaKind::Document
+        | MediaKind::Sticker
+        | MediaKind::AnimatedSticker
+        | MediaKind::Unsupported => None,
     }
 }
 
@@ -1252,8 +1286,11 @@ impl Messenger for TelegramMessenger {
                     MediaKind::Image => message::InputMessage::new().text(caption).photo(uploaded),
                     MediaKind::Audio { .. }
                     | MediaKind::Video
+                    | MediaKind::Gif
+                    | MediaKind::VideoNote
                     | MediaKind::Document
-                    | MediaKind::Sticker => {
+                    | MediaKind::Sticker
+                    | MediaKind::AnimatedSticker => {
                         let mut input = message::InputMessage::new()
                             .text(caption)
                             .document(uploaded);
@@ -1573,12 +1610,30 @@ mod tests {
 
         assert!(matches!(
             telegram_media_attribute(MediaKind::Video),
-            Some(Attribute::Video { .. })
+            Some(Attribute::Video {
+                round_message: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            telegram_media_attribute(MediaKind::Gif),
+            Some(Attribute::Video {
+                round_message: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            telegram_media_attribute(MediaKind::VideoNote),
+            Some(Attribute::Video {
+                round_message: true,
+                ..
+            })
         ));
         for kind in [
             MediaKind::Image,
             MediaKind::Document,
             MediaKind::Sticker,
+            MediaKind::AnimatedSticker,
             MediaKind::Unsupported,
         ] {
             assert!(telegram_media_attribute(kind.clone()).is_none(), "{kind:?}");

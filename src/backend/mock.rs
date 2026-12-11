@@ -322,7 +322,7 @@ impl Messenger for MockMessenger {
         });
         drop(state);
         match kind {
-            Some(MediaKind::Image) => {}
+            Some(MediaKind::Image | MediaKind::Sticker) => {}
             Some(MediaKind::Audio { .. }) => return Ok(Some(fixture_wav_bytes())),
             _ => return Ok(None),
         }

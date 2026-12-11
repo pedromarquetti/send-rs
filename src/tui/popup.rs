@@ -618,7 +618,7 @@ impl StatefulWidget for &mut PopUp {
                 // missing or undecodable audio track is reported as a separate
                 // non-fatal note; the frame viewport keeps rendering.
                 let audio_note = match audio.as_ref().map(|state| state.status) {
-                    Some(PlayState::Unavailable) => Some("🔇 no audio track"),
+                    Some(PlayState::Unavailable) => Some("No audio track"),
                     Some(PlayState::Error) => Some("⚠ audio unavailable — video only"),
                     _ => None,
                 };

@@ -276,7 +276,14 @@ pub enum MediaKind {
     },
     Video,
     Document,
+    /// Static sticker (WebP/PNG); rendered through the image pipeline.
     Sticker,
+    /// Animated sticker (WebM/TGS/lottie); rendered through the video pipeline.
+    AnimatedSticker,
+    /// Silent looping video message; rendered through the video pipeline.
+    Gif,
+    /// Round/portrait video message; rendered through the video pipeline.
+    VideoNote,
     Unsupported,
 }
 
@@ -287,7 +294,9 @@ impl MediaKind {
             Self::Audio { .. } => "Audio",
             Self::Video => "Video",
             Self::Document => "Document",
-            Self::Sticker => "Sticker",
+            Self::Sticker | Self::AnimatedSticker => "Sticker",
+            Self::Gif => "GIF",
+            Self::VideoNote => "Video note",
             Self::Unsupported => "Media",
         }
     }

@@ -1874,9 +1874,14 @@ impl App {
                     }
 
                     match msg.media.as_ref().map(|m| m.kind.clone()) {
-                        Some(MediaKind::Image) => self.open_image_popup(msg),
+                        Some(MediaKind::Image | MediaKind::Sticker) => self.open_image_popup(msg),
                         Some(MediaKind::Audio { .. }) => self.open_audio_popup(msg),
-                        Some(MediaKind::Video) => self.open_video_popup(msg),
+                        Some(
+                            MediaKind::Video
+                            | MediaKind::Gif
+                            | MediaKind::AnimatedSticker
+                            | MediaKind::VideoNote,
+                        ) => self.open_video_popup(msg),
                         _ => self.state.create_popup(PopupKind::Message(msg)),
                     }
                 }
@@ -3563,6 +3568,67 @@ mod tests {
 
         Some(std::fs::read(clip.path()).expect("generated clip is readable"))
     }
+    #[tokio::test]
+    async fn sticker_gif_and_video_note_kinds_reuse_the_right_popup() {
+        for (kind, wants_video) in [
+            (MediaKind::Image, false),
+            (MediaKind::Sticker, false),
+            (MediaKind::Video, true),
+            (MediaKind::Gif, true),
+            (MediaKind::AnimatedSticker, true),
+            (MediaKind::VideoNote, true),
+        ] {
+            let config = Config::default();
+            let keymap = config.keys.parse().unwrap();
+            let mock = MockMessenger::new("Telegram");
+            let mut app = App::new(
+                config,
+                keymap,
+                vec![MessengerKind::Mock(Provider::Telegram, mock.clone())],
+                false,
+                ratatui_image::picker::Picker::halfblocks(),
+                tokio::sync::mpsc::unbounded_channel().0,
+            )
+            .await;
+
+            let mut msg = video_demo_message();
+            msg.media = Some(MessageMedia {
+                kind: kind.clone(),
+                caption: None,
+                file_name: None,
+            });
+            msg.chat_id = ChatId::Telegram(103);
+            app.state.chat_state.open_chat = Some(OpenChat {
+                chat: audio_chat(),
+                history: vec![msg],
+                has_more_history: false,
+            });
+            app.state.chat_state.message_list_state.select(Some(0));
+            app.state.focus = Focus::Chat;
+
+            let select = app.state.keymap.select;
+            app.handle_main_key(select).await;
+
+            let popup = &app
+                .state
+                .pop_up
+                .as_ref()
+                .unwrap_or_else(|| panic!("{kind:?} must open a popup"))
+                .popup_type;
+            if wants_video {
+                assert!(
+                    matches!(popup, PopupKind::Video(_)),
+                    "{kind:?} must use the video pipeline"
+                );
+            } else {
+                assert!(
+                    matches!(popup, PopupKind::Image(_)),
+                    "{kind:?} must use the image pipeline"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn selecting_a_video_message_opens_a_video_popup_and_fetches() {
         // `open_video_popup` clones the messenger to move the fetch into a

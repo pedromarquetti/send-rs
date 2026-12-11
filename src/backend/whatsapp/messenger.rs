@@ -691,10 +691,10 @@ impl Messenger for WhatsAppMessenger {
             } => {
                 let media_type = match kind {
                     MediaKind::Image => MediaType::Image,
-                    MediaKind::Video => MediaType::Video,
+                    MediaKind::Video | MediaKind::Gif | MediaKind::VideoNote => MediaType::Video,
                     MediaKind::Audio { .. } => MediaType::Audio,
                     MediaKind::Document => MediaType::Document,
-                    MediaKind::Sticker => MediaType::Sticker,
+                    MediaKind::Sticker | MediaKind::AnimatedSticker => MediaType::Sticker,
                     MediaKind::Unsupported => {
                         return Err(BackendError::Other(
                             "WhatsApp: unsupported media kind".into(),

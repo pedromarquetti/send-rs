@@ -6473,7 +6473,7 @@ mod tests {
 
         let silent = render(PlayState::Unavailable);
         assert!(
-            silent.contains("no audio track"),
+            silent.contains("No audio track"),
             "a silent video must say audio is missing: {silent}"
         );
         assert!(

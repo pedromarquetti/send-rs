@@ -1865,6 +1865,159 @@ fn video_media_ref_extracts_cdn_fields_and_skips_incomplete_videos() {
 }
 
 #[test]
+fn gif_and_ptv_refs_preserve_their_kind() {
+    let gif = wa::Message {
+        video_message: MessageField::some(wa::message::VideoMessage {
+            direct_path: Some("/v/gif.mp4".into()),
+            media_key: Some(vec![0, 1, 2, 3]),
+            file_sha256: Some(vec![4, 5, 6, 7]),
+            file_enc_sha256: Some(vec![8, 9, 10, 11]),
+            file_length: Some(2048),
+            gif_playback: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let r = wa_media_ref(&gif).expect("complete GIF yields a ref");
+    assert_eq!(r.kind, MediaKind::Gif);
+    assert_eq!(r.direct_path, "/v/gif.mp4");
+
+    let ptv = wa::Message {
+        ptv_message: MessageField::some(wa::message::VideoMessage {
+            direct_path: Some("/v/note.mp4".into()),
+            media_key: Some(vec![1, 2, 3, 4]),
+            file_sha256: Some(vec![5, 6, 7, 8]),
+            file_enc_sha256: Some(vec![9, 10, 11, 12]),
+            file_length: Some(4096),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let r = wa_media_ref(&ptv).expect("complete PTV yields a ref");
+    assert_eq!(r.kind, MediaKind::VideoNote);
+    assert_eq!(r.direct_path, "/v/note.mp4");
+
+    // A PTV missing its direct path cannot be re-downloaded by reference.
+    let incomplete_ptv = wa::Message {
+        ptv_message: MessageField::some(wa::message::VideoMessage {
+            media_key: Some(vec![1, 2, 3, 4]),
+            file_length: Some(4096),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(wa_media_ref(&incomplete_ptv).is_none());
+}
+
+#[test]
+fn sticker_media_ref_extracts_cdn_fields_and_animation_kind() {
+    let sticker = wa::Message {
+        sticker_message: MessageField::some(wa::message::StickerMessage {
+            direct_path: Some("/v/sticker.webp".into()),
+            media_key: Some(vec![0, 1, 2, 3]),
+            file_sha256: Some(vec![4, 5, 6, 7]),
+            file_enc_sha256: Some(vec![8, 9, 10, 11]),
+            file_length: Some(512),
+            mimetype: Some("image/webp".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let r = wa_media_ref(&sticker).expect("complete sticker yields a ref");
+    assert_eq!(r.kind, MediaKind::Sticker);
+    assert_eq!(r.direct_path, "/v/sticker.webp");
+    assert_eq!(r.file_length, 512);
+
+    let animated = wa::Message {
+        sticker_message: MessageField::some(wa::message::StickerMessage {
+            direct_path: Some("/v/animated.webp".into()),
+            media_key: Some(vec![0, 1, 2, 3]),
+            file_sha256: Some(vec![4, 5, 6, 7]),
+            file_enc_sha256: Some(vec![8, 9, 10, 11]),
+            file_length: Some(512),
+            is_animated: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let r = wa_media_ref(&animated).expect("complete animated sticker yields a ref");
+    assert_eq!(r.kind, MediaKind::AnimatedSticker);
+
+    // A sticker missing its file hash cannot be decrypted later.
+    let incomplete = wa::Message {
+        sticker_message: MessageField::some(wa::message::StickerMessage {
+            direct_path: Some("/v/sticker.webp".into()),
+            media_key: Some(vec![0, 1, 2, 3]),
+            file_enc_sha256: Some(vec![8, 9, 10, 11]),
+            file_length: Some(512),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(wa_media_ref(&incomplete).is_none());
+}
+
+#[test]
+fn handle_wa_media_classifies_gifs_ptv_and_stickers() {
+    let clip = wa::Message {
+        video_message: MessageField::some(wa::message::VideoMessage::default()),
+        ..Default::default()
+    };
+    assert_eq!(handle_wa_media(&clip).unwrap().kind, MediaKind::Video);
+
+    let gif = wa::Message {
+        video_message: MessageField::some(wa::message::VideoMessage {
+            gif_playback: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert_eq!(handle_wa_media(&gif).unwrap().kind, MediaKind::Gif);
+
+    let ptv = wa::Message {
+        ptv_message: MessageField::some(wa::message::VideoMessage::default()),
+        ..Default::default()
+    };
+    assert_eq!(handle_wa_media(&ptv).unwrap().kind, MediaKind::VideoNote);
+
+    let sticker =
+        |is_animated: Option<bool>, is_lottie: Option<bool>, mimetype: &str| wa::Message {
+            sticker_message: MessageField::some(wa::message::StickerMessage {
+                mimetype: Some(mimetype.into()),
+                is_animated,
+                is_lottie,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+    assert_eq!(
+        handle_wa_media(&sticker(None, None, "image/webp"))
+            .unwrap()
+            .kind,
+        MediaKind::Sticker
+    );
+    assert_eq!(
+        handle_wa_media(&sticker(Some(true), None, "image/webp"))
+            .unwrap()
+            .kind,
+        MediaKind::AnimatedSticker
+    );
+    assert_eq!(
+        handle_wa_media(&sticker(None, Some(true), "image/webp"))
+            .unwrap()
+            .kind,
+        MediaKind::AnimatedSticker
+    );
+    assert_eq!(
+        handle_wa_media(&sticker(None, None, "video/webm"))
+            .unwrap()
+            .kind,
+        MediaKind::AnimatedSticker
+    );
+}
+
+#[test]
 fn a_stored_video_ref_downloads_as_a_video() {
     // The ref's kind decides the `MediaType` that decrypts the stream, and
     // the kinds use different CDN keys.
@@ -1878,8 +2031,20 @@ fn a_stored_video_ref_downloads_as_a_video() {
         }),
         Some(MediaType::Audio),
     );
+    assert_eq!(ref_media_type(&MediaKind::Gif), Some(MediaType::Video));
+    assert_eq!(
+        ref_media_type(&MediaKind::VideoNote),
+        Some(MediaType::Video)
+    );
+    assert_eq!(
+        ref_media_type(&MediaKind::Sticker),
+        Some(MediaType::Sticker)
+    );
+    assert_eq!(
+        ref_media_type(&MediaKind::AnimatedSticker),
+        Some(MediaType::Sticker)
+    );
     // Kinds that are never captured into `media_refs` have nothing to fetch.
-    assert_eq!(ref_media_type(&MediaKind::Sticker), None);
     assert_eq!(ref_media_type(&MediaKind::Document), None);
 }
 
@@ -2260,6 +2425,40 @@ fn outbound_sticker_builds_sticker_message() {
 }
 
 #[test]
+fn outbound_gif_sets_gif_playback() {
+    let msg = outbound_media_message(MediaKind::Gif, sample_cdn(), "loop.mp4", None, None).unwrap();
+    let vm = msg.video_message.as_option().unwrap();
+    assert_eq!(vm.gif_playback, Some(true));
+    assert_eq!(vm.mimetype.as_deref(), Some("video/mp4"));
+    assert!(!msg.ptv_message.is_set());
+}
+
+#[test]
+fn outbound_video_note_builds_ptv_message() {
+    let msg =
+        outbound_media_message(MediaKind::VideoNote, sample_cdn(), "note.mp4", None, None).unwrap();
+    let vm = msg.ptv_message.as_option().unwrap();
+    assert_eq!(vm.url.as_deref(), Some("https://cdn.example/u"));
+    assert_eq!(vm.mimetype.as_deref(), Some("video/mp4"));
+    assert!(!msg.video_message.is_set());
+}
+
+#[test]
+fn outbound_animated_sticker_sets_is_animated() {
+    let msg = outbound_media_message(
+        MediaKind::AnimatedSticker,
+        sample_cdn(),
+        "s.webp",
+        None,
+        None,
+    )
+    .unwrap();
+    let sm = msg.sticker_message.as_option().unwrap();
+    assert_eq!(sm.is_animated, Some(true));
+    assert_eq!(sm.mimetype.as_deref(), Some("image/webp"));
+}
+
+#[test]
 fn outbound_unsupported_kind_is_rejected() {
     let err = outbound_media_message(MediaKind::Unsupported, sample_cdn(), "x.bin", None, None)
         .err()
@@ -2375,6 +2574,8 @@ fn text_and_every_media_kind_carry_the_same_participant() {
     let kinds = [
         MediaKind::Image,
         MediaKind::Video,
+        MediaKind::Gif,
+        MediaKind::VideoNote,
         MediaKind::Audio {
             duration_secs: Some(1),
             is_voice: false,
@@ -2382,6 +2583,7 @@ fn text_and_every_media_kind_carry_the_same_participant() {
         },
         MediaKind::Document,
         MediaKind::Sticker,
+        MediaKind::AnimatedSticker,
     ];
     for kind in kinds {
         let msg =
@@ -2392,6 +2594,7 @@ fn text_and_every_media_kind_carry_the_same_participant() {
             .as_option()
             .map(|m| &m.context_info)
             .or_else(|| msg.video_message.as_option().map(|m| &m.context_info))
+            .or_else(|| msg.ptv_message.as_option().map(|m| &m.context_info))
             .or_else(|| msg.audio_message.as_option().map(|m| &m.context_info))
             .or_else(|| msg.document_message.as_option().map(|m| &m.context_info))
             .or_else(|| msg.sticker_message.as_option().map(|m| &m.context_info))
