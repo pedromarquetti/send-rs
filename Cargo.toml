@@ -2,6 +2,20 @@
 name = "send-rs"
 version = "0.12.0"
 edition = "2024"
+rust-version = "1.95"
+description = "A TUI client for WhatsApp and Telegram in one interface"
+license = "MIT"
+repository = "https://github.com/pedromarquetti/send-rs"
+readme = "README.md"
+keywords = ["tui", "whatsapp", "telegram", "messaging", "ratatui"]
+categories = ["command-line-utilities"]
+exclude = [
+  ".github/",
+  ".githooks/",
+  "AGENTS.md",
+  "*-plan.md",
+  "justfile",
+]
 
 [dependencies]
 anyhow = "1"
