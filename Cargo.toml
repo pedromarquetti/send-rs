@@ -9,13 +9,7 @@ repository = "https://github.com/pedromarquetti/send-rs"
 readme = "README.md"
 keywords = ["tui", "whatsapp", "telegram", "messaging", "ratatui"]
 categories = ["command-line-utilities"]
-exclude = [
-  ".github/",
-  ".githooks/",
-  "AGENTS.md",
-  "*-plan.md",
-  "justfile",
-]
+exclude = [".github/", ".githooks/", "AGENTS.md", "*-plan.md", "justfile"]
 
 [dependencies]
 anyhow = "1"
@@ -51,13 +45,12 @@ grammers-client = "0.10"
 grammers-session = { version = "0.10", features = ["sqlite-storage"] }
 grammers-tl-types = "0.10"
 
-# whatsapp-rust's `sqlite-storage` feature (upstream >= PR #1499) no longer
-# bundles SQLite by default: bundling moved to a separate `sqlite-storage-bundled`
-# feature. We keep `default-features = false` + `sqlite-storage` so the storage
-# links against system libsqlite3 and does NOT collide with grammers-session's
-# libsql-ffi at link time (duplicate sqlite3 symbols). Do NOT enable
+# whatsapp-rust's default features include `sqlite-storage-bundled`. We keep
+# `default-features = false` + `sqlite-storage` so the storage links against
+# system libsqlite3 and does NOT collide with grammers-session's libsql-ffi at
+# link time (duplicate sqlite3 symbols). Do NOT enable
 # `sqlite-storage-bundled`.
-whatsapp-rust = { version = "0.7.0", git = "https://github.com/oxidezap/whatsapp-rust", rev = "24652ea9e5fce77b56c2bc7a900ea06209a87da8", default-features = false, features = [
+whatsapp-rust = { version = "0.8.0", default-features = false, features = [
   "sqlite-storage",
   "tokio-transport",
   "tokio-runtime",

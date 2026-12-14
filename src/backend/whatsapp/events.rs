@@ -373,7 +373,7 @@ impl WhatsAppMessenger {
                 // authoritative, so a stale unpin can never clobber the
                 // current pin (see `WhatsAppState::apply_pin`).
                 let pinned = u.action.pinned.unwrap_or(false);
-                let changed = guard.apply_pin(&chat, pinned, u.timestamp.timestamp_millis());
+                let changed = guard.apply_pin(&chat, pinned, u.timestamp.as_millis());
 
                 if changed {
                     // Republish the whole list so the TUI reflects both pin
@@ -458,8 +458,11 @@ impl WhatsAppMessenger {
             Event::Presence(presence_update) => {
                 // Only track peers that have a chat row; unknown LIDs would
                 // otherwise grow the map without bounds.
-                let online = !presence_update.unavailable;
-                let last_seen = presence_update.last_seen.map(|ts| ts.timestamp());
+                let online = matches!(
+                    presence_update.status,
+                    whatsapp_rust::PresenceStatus::Available
+                );
+                let last_seen = presence_update.last_seen.map(|ts| ts.as_secs());
                 let label = presence_label(online, last_seen);
 
                 let mut st = state.write().await;

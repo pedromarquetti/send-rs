@@ -26,12 +26,12 @@ use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 use whatsapp_rust::Client;
 use whatsapp_rust::UploadOptions;
-use whatsapp_rust::download::DownloadParams;
+use whatsapp_rust::download::{DownloadLimits, DownloadParams};
 use whatsapp_rust::prelude::{Bot, EventDelivery, Jid, MessageBuilderExt, SqliteStore, wa};
 use whatsapp_rust::wacore::download::MediaType;
 use whatsapp_rust::wacore::store::DevicePropsOverride;
 use whatsapp_rust::wacore_binary::JidExt;
-use whatsapp_rust::waproto::whatsapp::device_props::{HistorySyncConfig, PlatformType};
+use whatsapp_rust::waproto::whatsapp::device_props::PlatformType;
 
 #[derive(Clone)]
 pub struct WhatsAppMessenger {
@@ -140,7 +140,7 @@ impl WhatsAppMessenger {
         current_qr: &Arc<RwLock<Option<String>>>,
         cache_path: &Path,
     ) -> Result<Bot, BackendError> {
-        let store = SqliteStore::new(store_path)
+        let store = SqliteStore::open(store_path)
             .await
             .map_err(|e| BackendError::Other(format!("WhatsApp: failed to open store: {e}")))?;
 
@@ -157,6 +157,11 @@ impl WhatsAppMessenger {
             }
         }
 
+        let mut history_sync = whatsapp_rust::wacore::store::device::default_history_sync_config();
+        history_sync.full_sync_days_limit = Some(365);
+        history_sync.on_demand_ready = Some(true);
+        history_sync.complete_on_demand_ready = Some(true);
+
         let builder = Bot::builder()
             .with_backend(store)
             // Upstream's `tokio-transport` default commits to the
@@ -169,12 +174,7 @@ impl WhatsAppMessenger {
                 DevicePropsOverride::new()
                     .with_platform_type(PlatformType::UWP)
                     .with_require_full_sync(true)
-                    .with_history_sync_config(HistorySyncConfig {
-                        full_sync_days_limit: Some(365),
-                        on_demand_ready: Some(true),
-                        complete_on_demand_ready: Some(true),
-                        ..whatsapp_rust::wacore::store::device::default_history_sync_config()
-                    }),
+                    .with_history_sync_config(history_sync),
             )
             // Ordered, bounded delivery: every event mutates one shared state,
             // and the guarantees depend on arrival order (an edit must not
@@ -633,11 +633,15 @@ impl Messenger for WhatsAppMessenger {
             &r.file_enc_sha256,
             r.file_length,
             media_type,
-        );
+        )
+        .map_err(|e| BackendError::Other(format!("WhatsApp: invalid media reference: {e}")))?;
 
         debug!(message_id = ?message_id, "Fetching WA media bytes on demand");
         let client = self.current_client();
-        let bytes = client.download(&params).await.map_err(BackendError::from)?;
+        let bytes = client
+            .download(&params, DownloadLimits::default())
+            .await
+            .map_err(BackendError::from)?;
 
         Ok((!bytes.is_empty()).then_some(bytes))
     }
@@ -742,19 +746,21 @@ impl Messenger for WhatsAppMessenger {
         };
 
         // BUG: Peers from Whatsapp groups are still receiving notifications as if i
-        // replied to them, even though i did not
+        // replied to them, even though i did not.
+        // Apparently iPhone users are getting notified only? need to manually test
         let result = client
             .send_message(jid.clone(), message)
             .await
             .map_err(BackendError::from)?;
 
+        let sent_id = result.message_id.to_string();
         debug!(to = %result.to,
-            message_id = %result.message_id,
+            message_id = %sent_id,
             fanout = ?result.recipient_fanout,
             "WhatsApp::messenger::send result for {:?}",result.message);
 
         let sent = Message {
-            message_id: result.message_id.clone().into(),
+            message_id: sent_id.clone().into(),
             chat_id: chat.clone(),
             sender: "You".into(),
             author_id: None,
@@ -783,18 +789,15 @@ impl Messenger for WhatsAppMessenger {
         {
             let mut state = self.state.write().await;
 
-            state.by_stanza_id.insert(
-                result.message_id.clone(),
-                (chat.clone(), sent.message_id.clone()),
-            );
+            state
+                .by_stanza_id
+                .insert(sent_id.clone(), (chat.clone(), sent.message_id.clone()));
 
             // Persist the outbound CDN reference alongside the stanza id so
             // own-sent media (audio clips in particular) resolves through
             // `media_bytes` without waiting for any server echo.
             if let Some(media_ref) = media_ref {
-                state
-                    .media_refs
-                    .insert(result.message_id.clone(), media_ref);
+                state.media_refs.insert(sent_id, media_ref);
             }
 
             let is_dup = state
@@ -842,7 +845,7 @@ impl Messenger for WhatsAppMessenger {
         let client = self.current_client();
 
         client
-            .revoke_message(jid, id.to_string(), whatsapp_rust::RevokeType::Sender)
+            .revoke_message_raw(jid, id.to_string(), whatsapp_rust::RevokeType::Sender)
             .await
             .map_err(BackendError::from)?;
 
@@ -896,7 +899,12 @@ impl Messenger for WhatsAppMessenger {
         let client = self.current_client();
 
         client
-            .edit_message(jid, id.to_string(), wa::Message::text(text.to_string()))
+            .edit_message_raw(
+                jid,
+                id.to_string(),
+                wa::Message::text(text.to_string()),
+                whatsapp_rust::EditOptions::default(),
+            )
             .await
             .map_err(BackendError::from)?;
 
@@ -937,7 +945,7 @@ impl Messenger for WhatsAppMessenger {
         // If the bot is running, flush persistence and stop the run loop before
         // returning. A never-started (disabled) instance has no run task to
         // await; it is already fully inert.
-        self.current_client().disconnect().await;
+        let _ = self.current_client().shutdown().await;
 
         let run_task = self.run_task.lock().unwrap().take();
         if let Some(task) = run_task {

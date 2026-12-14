@@ -79,7 +79,7 @@ pub(super) fn to_senders_msg(
         sender,
         author_id: Some(info.source.sender.to_string()),
         text,
-        timestamp: info.timestamp.timestamp(),
+        timestamp: info.timestamp.as_secs(),
         from_me,
         msg_actions: message_actions(from_me),
         media,

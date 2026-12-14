@@ -69,7 +69,10 @@ impl Default for WebSocketTransportFactory {
 impl TransportFactory for WebSocketTransportFactory {
     async fn create_transport(
         &self,
-    ) -> Result<(Arc<dyn Transport>, async_channel::Receiver<TransportEvent>), anyhow::Error> {
+    ) -> Result<
+        (Arc<dyn Transport>, async_channel::Receiver<TransportEvent>),
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
         let uri: http::Uri = WHATSAPP_WEB_WS_URL
             .parse()
             .context("WhatsApp: websocket URL is not a valid URI")?;

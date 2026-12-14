@@ -809,6 +809,12 @@ fn image_mime(file_name: &str) -> &'static str {
 /// reply context resolved once by the caller, so every media kind carries
 /// identical attribution. Deterministic given the CDN fields, so the mapping
 /// is testable offline.
+fn build<T: Default>(f: impl FnOnce(&mut T)) -> T {
+    let mut value = T::default();
+    f(&mut value);
+    value
+}
+
 pub(super) fn outbound_media_message(
     kind: MediaKind,
     cdn: CdnFields,
@@ -833,111 +839,106 @@ pub(super) fn outbound_media_message(
     let is_animated = matches!(&kind, MediaKind::AnimatedSticker).then_some(true);
 
     let message = match kind {
-        MediaKind::Image => WaMessage {
-            image_message: MessageField::some(wa::message::ImageMessage {
-                url: Some(url),
-                direct_path: Some(direct_path),
-                media_key: Some(media_key.to_vec()),
-                file_enc_sha256: Some(file_enc_sha256.to_vec()),
-                file_sha256: Some(file_sha256.to_vec()),
-                file_length: Some(file_length),
-                media_key_timestamp: Some(media_key_timestamp),
-                mimetype: Some(image_mime(file_name).into()),
-                caption,
-                context_info: context_info.map(MessageField::some).unwrap_or_default(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        MediaKind::Video | MediaKind::Gif => WaMessage {
-            video_message: MessageField::some(wa::message::VideoMessage {
-                url: Some(url),
-                direct_path: Some(direct_path),
-                media_key: Some(media_key.to_vec()),
-                file_enc_sha256: Some(file_enc_sha256.to_vec()),
-                file_sha256: Some(file_sha256.to_vec()),
-                file_length: Some(file_length),
-                media_key_timestamp: Some(media_key_timestamp),
-                streaming_sidecar,
-                gif_playback,
-                mimetype: Some("video/mp4".into()),
-                caption,
-                context_info: context_info.map(MessageField::some).unwrap_or_default(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        MediaKind::VideoNote => WaMessage {
-            ptv_message: MessageField::some(wa::message::VideoMessage {
-                url: Some(url),
-                direct_path: Some(direct_path),
-                media_key: Some(media_key.to_vec()),
-                file_enc_sha256: Some(file_enc_sha256.to_vec()),
-                file_sha256: Some(file_sha256.to_vec()),
-                file_length: Some(file_length),
-                media_key_timestamp: Some(media_key_timestamp),
-                streaming_sidecar,
-                mimetype: Some("video/mp4".into()),
-                caption,
-                context_info: context_info.map(MessageField::some).unwrap_or_default(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
+        MediaKind::Image => build(|message: &mut WaMessage| {
+            message.image_message =
+                MessageField::some(build(|image: &mut wa::message::ImageMessage| {
+                    image.url = Some(url);
+                    image.direct_path = Some(direct_path);
+                    image.media_key = Some(media_key.to_vec());
+                    image.file_enc_sha256 = Some(file_enc_sha256.to_vec());
+                    image.file_sha256 = Some(file_sha256.to_vec());
+                    image.file_length = Some(file_length);
+                    image.media_key_timestamp = Some(media_key_timestamp);
+                    image.mimetype = Some(image_mime(file_name).into());
+                    image.caption = caption;
+                    image.context_info = context_info.map(MessageField::some).unwrap_or_default();
+                }));
+        }),
+        MediaKind::Video | MediaKind::Gif => build(|message: &mut WaMessage| {
+            message.video_message =
+                MessageField::some(build(|video: &mut wa::message::VideoMessage| {
+                    video.url = Some(url);
+                    video.direct_path = Some(direct_path);
+                    video.media_key = Some(media_key.to_vec());
+                    video.file_enc_sha256 = Some(file_enc_sha256.to_vec());
+                    video.file_sha256 = Some(file_sha256.to_vec());
+                    video.file_length = Some(file_length);
+                    video.media_key_timestamp = Some(media_key_timestamp);
+                    video.streaming_sidecar = streaming_sidecar;
+                    video.gif_playback = gif_playback;
+                    video.mimetype = Some("video/mp4".into());
+                    video.caption = caption;
+                    video.context_info = context_info.map(MessageField::some).unwrap_or_default();
+                }));
+        }),
+        MediaKind::VideoNote => build(|message: &mut WaMessage| {
+            message.ptv_message =
+                MessageField::some(build(|video: &mut wa::message::VideoMessage| {
+                    video.url = Some(url);
+                    video.direct_path = Some(direct_path);
+                    video.media_key = Some(media_key.to_vec());
+                    video.file_enc_sha256 = Some(file_enc_sha256.to_vec());
+                    video.file_sha256 = Some(file_sha256.to_vec());
+                    video.file_length = Some(file_length);
+                    video.media_key_timestamp = Some(media_key_timestamp);
+                    video.streaming_sidecar = streaming_sidecar;
+                    video.mimetype = Some("video/mp4".into());
+                    video.caption = caption;
+                    video.context_info = context_info.map(MessageField::some).unwrap_or_default();
+                }));
+        }),
         MediaKind::Audio {
             duration_secs,
             is_voice,
             waveform,
-        } => WaMessage {
-            audio_message: MessageField::some(wa::message::AudioMessage {
-                url: Some(url),
-                direct_path: Some(direct_path),
-                media_key: Some(media_key.to_vec()),
-                file_enc_sha256: Some(file_enc_sha256.to_vec()),
-                file_sha256: Some(file_sha256.to_vec()),
-                file_length: Some(file_length),
-                media_key_timestamp: Some(media_key_timestamp),
-                streaming_sidecar,
-                seconds: duration_secs,
-                ptt: Some(is_voice),
-                waveform,
-                mimetype: Some("audio/ogg; codecs=opus".into()),
-                context_info: context_info.map(MessageField::some).unwrap_or_default(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        MediaKind::Document => WaMessage {
-            document_message: MessageField::some(wa::message::DocumentMessage {
-                url: Some(url),
-                direct_path: Some(direct_path),
-                media_key: Some(media_key.to_vec()),
-                file_enc_sha256: Some(file_enc_sha256.to_vec()),
-                file_sha256: Some(file_sha256.to_vec()),
-                file_length: Some(file_length),
-                media_key_timestamp: Some(media_key_timestamp),
-                mimetype: Some("application/octet-stream".into()),
-                file_name: Some(file_name.to_string()),
-                caption,
-                context_info: context_info.map(MessageField::some).unwrap_or_default(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        MediaKind::Sticker | MediaKind::AnimatedSticker => WaMessage {
-            sticker_message: MessageField::some(wa::message::StickerMessage {
-                url: Some(url),
-                direct_path: Some(direct_path),
-                media_key: Some(media_key.to_vec()),
-                mimetype: Some("image/webp".into()),
-                file_length: Some(file_length),
-                media_key_timestamp: Some(media_key_timestamp),
-                is_animated,
-                context_info: context_info.map(MessageField::some).unwrap_or_default(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
+        } => build(|message: &mut WaMessage| {
+            message.audio_message =
+                MessageField::some(build(|audio: &mut wa::message::AudioMessage| {
+                    audio.url = Some(url);
+                    audio.direct_path = Some(direct_path);
+                    audio.media_key = Some(media_key.to_vec());
+                    audio.file_enc_sha256 = Some(file_enc_sha256.to_vec());
+                    audio.file_sha256 = Some(file_sha256.to_vec());
+                    audio.file_length = Some(file_length);
+                    audio.media_key_timestamp = Some(media_key_timestamp);
+                    audio.streaming_sidecar = streaming_sidecar;
+                    audio.seconds = duration_secs;
+                    audio.ptt = Some(is_voice);
+                    audio.waveform = waveform;
+                    audio.mimetype = Some("audio/ogg; codecs=opus".into());
+                    audio.context_info = context_info.map(MessageField::some).unwrap_or_default();
+                }));
+        }),
+        MediaKind::Document => build(|message: &mut WaMessage| {
+            message.document_message =
+                MessageField::some(build(|document: &mut wa::message::DocumentMessage| {
+                    document.url = Some(url);
+                    document.direct_path = Some(direct_path);
+                    document.media_key = Some(media_key.to_vec());
+                    document.file_enc_sha256 = Some(file_enc_sha256.to_vec());
+                    document.file_sha256 = Some(file_sha256.to_vec());
+                    document.file_length = Some(file_length);
+                    document.media_key_timestamp = Some(media_key_timestamp);
+                    document.mimetype = Some("application/octet-stream".into());
+                    document.file_name = Some(file_name.to_string());
+                    document.caption = caption;
+                    document.context_info =
+                        context_info.map(MessageField::some).unwrap_or_default();
+                }));
+        }),
+        MediaKind::Sticker | MediaKind::AnimatedSticker => build(|message: &mut WaMessage| {
+            message.sticker_message =
+                MessageField::some(build(|sticker: &mut wa::message::StickerMessage| {
+                    sticker.url = Some(url);
+                    sticker.direct_path = Some(direct_path);
+                    sticker.media_key = Some(media_key.to_vec());
+                    sticker.mimetype = Some("image/webp".into());
+                    sticker.file_length = Some(file_length);
+                    sticker.media_key_timestamp = Some(media_key_timestamp);
+                    sticker.is_animated = is_animated;
+                    sticker.context_info = context_info.map(MessageField::some).unwrap_or_default();
+                }));
+        }),
         MediaKind::Unsupported => {
             return Err(BackendError::Other(
                 "WhatsApp: unsupported media kind".into(),

@@ -476,12 +476,12 @@ libraries already support but senders has not wired up yet are not listed here.
   [manual smoke test](#manual-cold-start-smoke-test) and must never run in CI:
   no credentials, QR captures, `wa.db` or `wp_cache.json` belong in the
   repository.
-- **Dependency pinning:** `whatsapp-rust` is pinned to rev
-  `24652ea9e5fce77b56c2bc7a900ea06209a87da8` in `Cargo.toml`. It builds with
-  `default-features = false` + `sqlite-storage` (system `libsqlite3`);
-  `sqlite-storage-bundled` must stay off — the bundled library would export a
-  second set of `sqlite3` symbols next to grammers-session's `libsql-ffi` and
-  break linking. CI rejects that feature combination explicitly.
+- **Dependency pinning:** `whatsapp-rust` is pinned to `0.8.0` in
+  `Cargo.toml`. It builds with `default-features = false` + `sqlite-storage`
+  (system `libsqlite3`); `sqlite-storage-bundled` must stay off — it is part of
+  the crate's default features, and the bundled library would export a second
+  set of `sqlite3` symbols next to grammers-session's `libsql-ffi` and break
+  linking. CI rejects that feature combination explicitly.
 
 ## Built with
 

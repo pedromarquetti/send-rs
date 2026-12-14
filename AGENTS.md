@@ -102,9 +102,7 @@ types.
 - Online: <https://docs.rs/grammers-client>,
   <https://codeberg.org/Lonami/grammers>
 
-### WhatsApp (whatsapp-rust). Consult the official upstream source/docs; the local
-
-dep is temporary and must not be treated as authoritative:
+### WhatsApp (whatsapp-rust). Consult the official upstream source/docs:
 
 - Repo (source): <https://github.com/oxidezap/whatsapp-rust> — key files:
   `src/bot.rs` (Bot builder/lifecycle,
@@ -117,14 +115,10 @@ dep is temporary and must not be treated as authoritative:
   (`Backend` trait).
 - Protocol ground truth: <https://github.com/oxidezap/whatspec> (structured
   WhatsApp Web IR).
-- Pin version expectations to the `whatsapp-rust` entry in `Cargo.toml`
-  (currently rev `24652ea9e5fce77b56c2bc7a900ea06209a87da8`) and check
-  `Cargo.lock` before assuming any API; verify signatures in the pinned source
-  above rather than guessing from memory.
 
-Both deps are version-pinned (`grammers-client 0.10`, `whatsapp-rust` entry in
-`Cargo.toml`). Do not suggest APIs from older/newer versions without checking
-the pinned source above.
+Both deps are version-pinned (`grammers-client 0.10`, `whatsapp-rust 0.8.0`).
+Do not suggest APIs from older/newer versions without checking the pinned
+source above.
 
 ## Conventions
 

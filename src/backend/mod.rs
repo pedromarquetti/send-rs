@@ -447,6 +447,28 @@ impl From<whatsapp_rust::SendError> for BackendError {
     }
 }
 
+impl From<whatsapp_rust::ReceiptError> for BackendError {
+    fn from(err: whatsapp_rust::ReceiptError) -> Self {
+        use whatsapp_rust::ReceiptError;
+        match err {
+            ReceiptError::Read(e) | ReceiptError::Played(e) => BackendError::from(e),
+            other => BackendError::Other(format!("WhatsApp: {other}")),
+        }
+    }
+}
+
+impl From<whatsapp_rust::ClientUploadError> for BackendError {
+    fn from(err: whatsapp_rust::ClientUploadError) -> Self {
+        BackendError::Other(format!("WhatsApp: {err}"))
+    }
+}
+
+impl From<whatsapp_rust::download::ClientDownloadError> for BackendError {
+    fn from(err: whatsapp_rust::download::ClientDownloadError) -> Self {
+        BackendError::Other(format!("WhatsApp: {err}"))
+    }
+}
+
 #[async_trait::async_trait]
 pub trait Messenger: Send + Sync {
     async fn is_authenticated(&self) -> bool;

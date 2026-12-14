@@ -348,16 +348,15 @@ impl WhatsAppState {
             None
         };
 
-        Ok(wa::ContextInfo {
-            stanza_id: Some(reply_to.to_string()),
-            participant,
-            quoted_message: self
-                .raw_messages
-                .get(&**reply_to)
-                .map(|m| MessageField::from_box(m.prepare_for_quote()))
-                .unwrap_or_default(),
-            ..Default::default()
-        })
+        let mut context = wa::ContextInfo::default();
+        context.stanza_id = Some(reply_to.to_string());
+        context.participant = participant;
+        context.quoted_message = self
+            .raw_messages
+            .get(&**reply_to)
+            .map(|m| MessageField::from_box(m.prepare_for_quote()))
+            .unwrap_or_default();
+        Ok(context)
     }
 
     /// Rewrite the text of a stored message (by its original id) and refresh

@@ -31,10 +31,20 @@ use crate::backend::{
     BackendError, BackendEvent, Chat, ChatId, MediaKind, Message, MessageAction, MessageId,
     MessageMedia, Messenger,
 };
-use chrono::TimeZone;
 use std::time::Duration;
+use whatsapp_rust::PresenceStatus;
 use whatsapp_rust::prelude::MessageField;
 use whatsapp_rust::wacore::types::message::MessageSource;
+
+fn build<T: Default>(f: impl FnOnce(&mut T)) -> T {
+    let mut value = T::default();
+    f(&mut value);
+    value
+}
+
+fn ts_millis(millis: i64) -> whatsapp_rust::Timestamp {
+    whatsapp_rust::Timestamp::from_millis(millis).expect("valid test timestamp")
+}
 
 fn pn(num: &str) -> Jid {
     Jid::pn(num)
@@ -54,7 +64,7 @@ fn msg_info(chat: &Jid, sender: &Jid, push_name: &str, id: &str, from_me: bool) 
         },
         id: id.into(),
         push_name: push_name.into(),
-        timestamp: chrono::Utc.timestamp_opt(1000, 0).unwrap(),
+        timestamp: ts_millis(1_000_000),
         ..Default::default()
     }
 }
@@ -87,89 +97,78 @@ fn web_msg(
     push_name: &str,
     text: &str,
 ) -> wa::HistorySyncMsg {
-    wa::HistorySyncMsg {
-        message: MessageField::some(wa::WebMessageInfo {
-            key: MessageField::some(wa::MessageKey {
-                id: Some(id.to_string()),
-                remote_jid: Some(chat.to_string()),
-                from_me: Some(from_me),
-                participant: participant.map(str::to_string),
-            }),
-            message: MessageField::some(wa::Message::text(text.to_string())),
-            message_timestamp: Some(ts),
-            push_name: Some(push_name.to_string()),
-            ..Default::default()
-        }),
-        ..Default::default()
-    }
+    build(|value: &mut wa::HistorySyncMsg| {
+        value.message = MessageField::some(build(|value: &mut wa::WebMessageInfo| {
+            value.key = MessageField::some(build(|value: &mut wa::MessageKey| {
+                value.id = Some(id.to_string());
+                value.remote_jid = Some(chat.to_string());
+                value.from_me = Some(from_me);
+                value.participant = participant.map(str::to_string);
+            }));
+            value.message = MessageField::some(wa::Message::text(text.to_string()));
+            value.message_timestamp = Some(ts);
+            value.push_name = Some(push_name.to_string());
+        }));
+    })
 }
 
 fn conversation(id: &str, messages: Vec<wa::HistorySyncMsg>) -> wa::Conversation {
-    wa::Conversation {
-        id: id.to_string(),
-        messages,
-        ..Default::default()
-    }
+    build(|value: &mut wa::Conversation| {
+        value.id = id.to_string();
+        value.messages = messages;
+    })
 }
 
 #[test]
 fn skip_filter_drops_ghost_lid_rows() {
-    let ghost = wa::Conversation {
-        id: "255202829570287@lid".to_string(),
-        ..Default::default()
-    };
+    let ghost = build(|value: &mut wa::Conversation| {
+        value.id = "255202829570287@lid".to_string();
+    });
     assert!(
         should_skip_conversation(&ghost).is_some(),
         "never-started LID row with no pn is a ghost"
     );
 
     // A real LID chat has thread metadata and/or a peer phone number.
-    let real_lid = wa::Conversation {
-        id: "255202829570287@lid".to_string(),
-        pn_jid: Some("15550000001@s.whatsapp.net".to_string()),
-        ..Default::default()
-    };
+    let real_lid = build(|value: &mut wa::Conversation| {
+        value.id = "255202829570287@lid".to_string();
+        value.pn_jid = Some("15550000001@s.whatsapp.net".to_string());
+    });
     assert!(should_skip_conversation(&real_lid).is_none());
 
-    let real_pn = wa::Conversation {
-        id: "15550000002@s.whatsapp.net".to_string(),
-        ..Default::default()
-    };
+    let real_pn = build(|value: &mut wa::Conversation| {
+        value.id = "15550000002@s.whatsapp.net".to_string();
+    });
     assert!(should_skip_conversation(&real_pn).is_none());
 
     // A group the account left (read_only) is not a chat anymore.
-    let left_group = wa::Conversation {
-        id: "111222333@g.us".to_string(),
-        read_only: Some(true),
-        ..Default::default()
-    };
+    let left_group = build(|value: &mut wa::Conversation| {
+        value.id = "111222333@g.us".to_string();
+        value.read_only = Some(true);
+    });
     assert!(should_skip_conversation(&left_group).is_some());
 
     // A live joined group is kept.
-    let joined_group = wa::Conversation {
-        id: "111222333@g.us".to_string(),
-        read_only: Some(false),
-        ..Default::default()
-    };
+    let joined_group = build(|value: &mut wa::Conversation| {
+        value.id = "111222333@g.us".to_string();
+        value.read_only = Some(false);
+    });
     assert!(should_skip_conversation(&joined_group).is_none());
 
     // pnh duplicate / marketing / suspended / parent community are junk.
     for conv in [
-        wa::Conversation {
-            id: "255202829570287@lid".to_string(),
-            pnh_duplicate_lid_thread: Some(true),
-            ..Default::default()
-        },
-        wa::Conversation {
-            id: "15550000003@s.whatsapp.net".to_string(),
-            is_marketing_message_thread: Some(true),
-            ..Default::default()
-        },
-        wa::Conversation {
-            id: "15550000003@s.whatsapp.net".to_string(),
-            suspended: Some(true),
-            ..Default::default()
-        },
+        build(|value: &mut wa::Conversation| {
+            value.id = "255202829570287@lid".to_string();
+            value.pnh_duplicate_lid_thread = Some(true);
+        }),
+        build(|value: &mut wa::Conversation| {
+            value.id = "15550000003@s.whatsapp.net".to_string();
+            value.is_marketing_message_thread = Some(true);
+        }),
+        build(|value: &mut wa::Conversation| {
+            value.id = "15550000003@s.whatsapp.net".to_string();
+            value.suspended = Some(true);
+        }),
     ] {
         assert!(should_skip_conversation(&conv).is_some());
     }
@@ -186,11 +185,10 @@ fn lid_conversation_resolves_name_via_pn_jid() {
     let no_verified = HashSet::new();
 
     // LID-keyed thread; the contact name must come from the PN pushname.
-    let lid = wa::Conversation {
-        id: "255202829570287@lid".to_string(),
-        pn_jid: Some("15550000001@s.whatsapp.net".to_string()),
-        ..Default::default()
-    };
+    let lid = build(|value: &mut wa::Conversation| {
+        value.id = "255202829570287@lid".to_string();
+        value.pn_jid = Some("15550000001@s.whatsapp.net".to_string());
+    });
     assert_eq!(
         resolve_conversation_name(&lid, &pushnames, &empty, &no_verified),
         ("Alice".to_string(), false),
@@ -198,10 +196,9 @@ fn lid_conversation_resolves_name_via_pn_jid() {
     );
 
     // PN-keyed thread without a name/display_name falls back to pushname.
-    let pn_chat = wa::Conversation {
-        id: "15550000001@s.whatsapp.net".to_string(),
-        ..Default::default()
-    };
+    let pn_chat = build(|value: &mut wa::Conversation| {
+        value.id = "15550000001@s.whatsapp.net".to_string();
+    });
     assert_eq!(
         resolve_conversation_name(&pn_chat, &pushnames, &empty, &no_verified),
         ("Alice".to_string(), false)
@@ -214,10 +211,9 @@ fn lid_conversation_resolves_name_via_pn_jid() {
         "15550000004@lid".to_string(),
         "+15 55 0000-0004".to_string(),
     );
-    let lid_learned = wa::Conversation {
-        id: "15550000004@lid".to_string(),
-        ..Default::default()
-    };
+    let lid_learned = build(|value: &mut wa::Conversation| {
+        value.id = "15550000004@lid".to_string();
+    });
     assert_eq!(
         resolve_conversation_name(&lid_learned, &pushnames, &usync, &no_verified),
         ("+15 55 0000-0004".to_string(), false)
@@ -230,11 +226,10 @@ fn lid_conversation_resolves_name_via_pn_jid() {
     );
     let mut verified = HashSet::new();
     verified.insert("15550000003@s.whatsapp.net".to_string());
-    let biz = wa::Conversation {
-        id: "15550000005@lid".to_string(),
-        pn_jid: Some("15550000003@s.whatsapp.net".to_string()),
-        ..Default::default()
-    };
+    let biz = build(|value: &mut wa::Conversation| {
+        value.id = "15550000005@lid".to_string();
+        value.pn_jid = Some("15550000003@s.whatsapp.net".to_string());
+    });
     assert_eq!(
         resolve_conversation_name(&biz, &pushnames, &usync, &verified),
         ("ACME Bots".to_string(), true),
@@ -243,10 +238,9 @@ fn lid_conversation_resolves_name_via_pn_jid() {
 
     // A LID thread with no PN, no pushname, no usync name and no phone
     // fallback keeps the bare LID.
-    let bare = wa::Conversation {
-        id: "255202829570287@lid".to_string(),
-        ..Default::default()
-    };
+    let bare = build(|value: &mut wa::Conversation| {
+        value.id = "255202829570287@lid".to_string();
+    });
     assert_eq!(
         resolve_conversation_name(&bare, &pushnames, &empty, &no_verified),
         ("255202829570287".to_string(), false)
@@ -295,22 +289,20 @@ fn upsert_keeps_known_group_title_when_sync_carries_raw_jid() {
     let chat_id = ChatId::jid_to_chat_id(group);
 
     // Full sync record with the real subject.
-    let titled = wa::Conversation {
-        id: group.to_string(),
-        name: Some("Teste".to_string()),
-        ..Default::default()
-    };
+    let titled = build(|value: &mut wa::Conversation| {
+        value.id = group.to_string();
+        value.name = Some("Teste".to_string());
+    });
 
     st.upsert_conversation(&titled, chat_id.clone());
     assert_eq!(st.chats[0].contact_name, "Teste");
 
     // Periodic sync record whose subject is the raw JID (empty on the
     // phone): must not clobber the known title.
-    let raw = wa::Conversation {
-        id: group.to_string(),
-        name: Some(group.to_string()),
-        ..Default::default()
-    };
+    let raw = build(|value: &mut wa::Conversation| {
+        value.id = group.to_string();
+        value.name = Some(group.to_string());
+    });
     st.upsert_conversation(&raw, chat_id.clone());
     assert_eq!(
         st.chats[0].contact_name, "Teste",
@@ -320,11 +312,10 @@ fn upsert_keeps_known_group_title_when_sync_carries_raw_jid() {
     // A genuinely new group without a subject renders its JID until a
     // real title arrives.
     let new_group = "111222333444@g.us";
-    let fresh = wa::Conversation {
-        id: new_group.to_string(),
-        name: Some(new_group.to_string()),
-        ..Default::default()
-    };
+    let fresh = build(|value: &mut wa::Conversation| {
+        value.id = new_group.to_string();
+        value.name = Some(new_group.to_string());
+    });
     st.upsert_conversation(&fresh, ChatId::jid_to_chat_id(new_group));
     assert_eq!(st.chats[1].contact_name, new_group);
 }
@@ -345,21 +336,19 @@ fn upsert_snapshot_clears_cached_unread() {
     };
 
     // ...is cleared once the phone has read it and the sync snapshot says 0.
-    let read_conv = wa::Conversation {
-        id: "15550000001@s.whatsapp.net".to_string(),
-        unread_count: Some(0),
-        ..Default::default()
-    };
+    let read_conv = build(|value: &mut wa::Conversation| {
+        value.id = "15550000001@s.whatsapp.net".to_string();
+        value.unread_count = Some(0);
+    });
     st.upsert_conversation(&read_conv, chat.clone());
     assert!(!st.chats[0].unread);
     assert_eq!(st.chats[0].unread_count, 0);
 
     // A snapshot with unread still bumps a previously-read chat.
-    let unread_conv = wa::Conversation {
-        id: "15550000001@s.whatsapp.net".to_string(),
-        unread_count: Some(2),
-        ..Default::default()
-    };
+    let unread_conv = build(|value: &mut wa::Conversation| {
+        value.id = "15550000001@s.whatsapp.net".to_string();
+        value.unread_count = Some(2);
+    });
     st.upsert_conversation(&unread_conv, chat.clone());
     assert!(st.chats[0].unread);
     assert_eq!(st.chats[0].unread_count, 2);
@@ -380,10 +369,9 @@ fn upsert_snapshot_without_pin_preserves_applied_fixed() {
         ..Default::default()
     };
 
-    let conv = wa::Conversation {
-        id: "15550000001@s.whatsapp.net".to_string(),
-        ..Default::default()
-    };
+    let conv = build(|value: &mut wa::Conversation| {
+        value.id = "15550000001@s.whatsapp.net".to_string();
+    });
     st.upsert_conversation(&conv, chat.clone());
     assert!(
         st.chats[0].fixed,
@@ -392,19 +380,17 @@ fn upsert_snapshot_without_pin_preserves_applied_fixed() {
 
     // A sync that does carry a pin value is authoritative: Some(1) keeps it,
     // Some(0) clears it.
-    let pinned = wa::Conversation {
-        id: "15550000001@s.whatsapp.net".to_string(),
-        pinned: Some(1),
-        ..Default::default()
-    };
+    let pinned = build(|value: &mut wa::Conversation| {
+        value.id = "15550000001@s.whatsapp.net".to_string();
+        value.pinned = Some(1);
+    });
     st.upsert_conversation(&pinned, chat.clone());
     assert!(st.chats[0].fixed);
 
-    let unpinned = wa::Conversation {
-        id: "15550000001@s.whatsapp.net".to_string(),
-        pinned: Some(0),
-        ..Default::default()
-    };
+    let unpinned = build(|value: &mut wa::Conversation| {
+        value.id = "15550000001@s.whatsapp.net".to_string();
+        value.pinned = Some(0);
+    });
     st.upsert_conversation(&unpinned, chat.clone());
     assert!(!st.chats[0].fixed, "Some(0) is an explicit unpin");
 }
@@ -467,10 +453,9 @@ fn apply_pin_remembered_for_later_row_creation() {
         "no row yet, nothing changed"
     );
 
-    let conv = wa::Conversation {
-        id: "15550000001@s.whatsapp.net".to_string(),
-        ..Default::default()
-    };
+    let conv = build(|value: &mut wa::Conversation| {
+        value.id = "15550000001@s.whatsapp.net".to_string();
+    });
     st.upsert_conversation(&conv, chat);
     assert!(
         st.chats[0].fixed,
@@ -587,11 +572,12 @@ async fn archive_and_mark_read_reach_the_phone_keyed_row_through_a_lid_jid() {
         &Arc::new(Event::ArchiveUpdate(
             ArchiveUpdate::builder()
                 .jid(lid.clone())
-                .timestamp(chrono::Utc::now())
-                .action(Box::new(wa::sync_action_value::ArchiveChatAction {
-                    archived: Some(true),
-                    ..Default::default()
-                }))
+                .timestamp(ts_millis(chrono::Utc::now().timestamp_millis()))
+                .action(Box::new(build(
+                    |value: &mut wa::sync_action_value::ArchiveChatAction| {
+                        value.archived = Some(true);
+                    },
+                )))
                 .from_full_sync(false)
                 .build(),
         )),
@@ -606,11 +592,12 @@ async fn archive_and_mark_read_reach_the_phone_keyed_row_through_a_lid_jid() {
         &Arc::new(Event::MarkChatAsReadUpdate(
             MarkChatAsReadUpdate::builder()
                 .jid(lid)
-                .timestamp(chrono::Utc::now())
-                .action(Box::new(wa::sync_action_value::MarkChatAsReadAction {
-                    read: Some(true),
-                    ..Default::default()
-                }))
+                .timestamp(ts_millis(chrono::Utc::now().timestamp_millis()))
+                .action(Box::new(build(
+                    |value: &mut wa::sync_action_value::MarkChatAsReadAction| {
+                        value.read = Some(true);
+                    },
+                )))
                 .from_full_sync(false)
                 .build(),
         )),
@@ -660,30 +647,27 @@ fn upsert_self_chat_is_named_myself() {
 
     // Self-chat keyed by the own phone number, even with a pushname that
     // would otherwise resolve.
-    let conv = wa::Conversation {
-        id: "15551234567@s.whatsapp.net".to_string(),
-        name: Some("Test".to_string()),
-        ..Default::default()
-    };
+    let conv = build(|value: &mut wa::Conversation| {
+        value.id = "15551234567@s.whatsapp.net".to_string();
+        value.name = Some("Test".to_string());
+    });
     st.upsert_conversation(&conv, ChatId::jid_to_chat_id("15551234567@s.whatsapp.net"));
     assert_eq!(st.chats[0].contact_name, "Myself");
     assert!(!st.chats[0].verified);
 
     // Self-chat keyed by the own LID (no phone twin yet) is Myself too.
-    let lid_conv = wa::Conversation {
-        id: "123456789012345@lid".to_string(),
-        conversation_timestamp: Some(1),
-        ..Default::default()
-    };
+    let lid_conv = build(|value: &mut wa::Conversation| {
+        value.id = "123456789012345@lid".to_string();
+        value.conversation_timestamp = Some(1);
+    });
     st.upsert_conversation(&lid_conv, ChatId::jid_to_chat_id("123456789012345@lid"));
     assert_eq!(st.chats[1].contact_name, "Myself");
 
     // A peer chat is untouched by the self-chat rule.
-    let peer = wa::Conversation {
-        id: "15559998877@s.whatsapp.net".to_string(),
-        name: Some("Alice".to_string()),
-        ..Default::default()
-    };
+    let peer = build(|value: &mut wa::Conversation| {
+        value.id = "15559998877@s.whatsapp.net".to_string();
+        value.name = Some("Alice".to_string());
+    });
     st.upsert_conversation(&peer, ChatId::jid_to_chat_id("15559998877@s.whatsapp.net"));
     assert_eq!(st.chats[2].contact_name, "Alice");
 }
@@ -922,17 +906,15 @@ fn edit_rewrites_stored_message_via_protocol_message() {
         ..Default::default()
     });
 
-    let wa_msg = wa::Message {
-        protocol_message: MessageField::some(wa::message::ProtocolMessage {
-            key: MessageField::some(wa::MessageKey {
-                id: Some("orig-1".to_string()),
-                ..Default::default()
-            }),
-            edited_message: MessageField::some(wa::Message::text("after".to_string())),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
+    let wa_msg = build(|value: &mut wa::Message| {
+        value.protocol_message =
+            MessageField::some(build(|value: &mut wa::message::ProtocolMessage| {
+                value.key = MessageField::some(build(|value: &mut wa::MessageKey| {
+                    value.id = Some("orig-1".to_string());
+                }));
+                value.edited_message = MessageField::some(wa::Message::text("after".to_string()));
+            }));
+    });
     let mut info = msg_info(
         &pn("15550000001"),
         &pn("15550000001"),
@@ -960,12 +942,12 @@ fn edit_rewrites_stored_message_via_top_level_edited_message() {
         vec![build_msg("orig-1", "before", &chat, false)],
     );
 
-    let wa_msg = wa::Message {
-        edited_message: MessageField::some(wa::message::FutureProofMessage {
-            message: MessageField::some(wa::Message::text("after".to_string())),
-        }),
-        ..Default::default()
-    };
+    let wa_msg = build(|value: &mut wa::Message| {
+        value.edited_message =
+            MessageField::some(build(|value: &mut wa::message::FutureProofMessage| {
+                value.message = MessageField::some(wa::Message::text("after".to_string()));
+            }));
+    });
     // No protocol_message key: the target falls back to the stanza id.
     let mut info = msg_info(
         &pn("15550000001"),
@@ -991,17 +973,15 @@ fn edit_of_unknown_message_is_deferred_until_its_base_arrives() {
         vec![build_msg("orig-1", "before", &chat, false)],
     );
 
-    let wa_msg = wa::Message {
-        protocol_message: MessageField::some(wa::message::ProtocolMessage {
-            key: MessageField::some(wa::MessageKey {
-                id: Some("later-9".to_string()),
-                ..Default::default()
-            }),
-            edited_message: MessageField::some(wa::Message::text("after".to_string())),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
+    let wa_msg = build(|value: &mut wa::Message| {
+        value.protocol_message =
+            MessageField::some(build(|value: &mut wa::message::ProtocolMessage| {
+                value.key = MessageField::some(build(|value: &mut wa::MessageKey| {
+                    value.id = Some("later-9".to_string());
+                }));
+                value.edited_message = MessageField::some(wa::Message::text("after".to_string()));
+            }));
+    });
     let mut info = msg_info(
         &pn("15550000001"),
         &pn("15550000001"),
@@ -1029,16 +1009,16 @@ fn edit_of_unknown_message_is_deferred_until_its_base_arrives() {
 fn a_deferred_edit_applies_once_its_base_is_cached() {
     let chat = ChatId::jid_to_chat_id("15550000001@s.whatsapp.net");
     let mut st = WhatsAppState::default();
-    let edit_msg = |id: &str, text: &str| wa::Message {
-        protocol_message: MessageField::some(wa::message::ProtocolMessage {
-            key: MessageField::some(wa::MessageKey {
-                id: Some(id.to_string()),
-                ..Default::default()
-            }),
-            edited_message: MessageField::some(wa::Message::text(text.to_string())),
-            ..Default::default()
-        }),
-        ..Default::default()
+    let edit_msg = |id: &str, text: &str| {
+        build(|value: &mut wa::Message| {
+            value.protocol_message =
+                MessageField::some(build(|value: &mut wa::message::ProtocolMessage| {
+                    value.key = MessageField::some(build(|value: &mut wa::MessageKey| {
+                        value.id = Some(id.to_string());
+                    }));
+                    value.edited_message = MessageField::some(wa::Message::text(text.to_string()));
+                }));
+        })
     };
     let mut info = msg_info(
         &pn("15550000001"),
@@ -1080,16 +1060,17 @@ fn a_deferred_edit_applies_once_its_base_is_cached() {
 fn unresolved_edits_are_capped() {
     let chat = ChatId::jid_to_chat_id("15550000001@s.whatsapp.net");
     let mut st = WhatsAppState::default();
-    let edit_msg = |id: &str| wa::Message {
-        protocol_message: MessageField::some(wa::message::ProtocolMessage {
-            key: MessageField::some(wa::MessageKey {
-                id: Some(id.to_string()),
-                ..Default::default()
-            }),
-            edited_message: MessageField::some(wa::Message::text("after".to_string())),
-            ..Default::default()
-        }),
-        ..Default::default()
+    let edit_msg = |id: &str| {
+        build(|value: &mut wa::Message| {
+            value.protocol_message =
+                MessageField::some(build(|value: &mut wa::message::ProtocolMessage| {
+                    value.key = MessageField::some(build(|value: &mut wa::MessageKey| {
+                        value.id = Some(id.to_string());
+                    }));
+                    value.edited_message =
+                        MessageField::some(wa::Message::text("after".to_string()));
+                }));
+        })
     };
     let mut info = msg_info(&pn("15550000001"), &pn("15550000001"), "Alice", "x", false);
     info.edit = EditAttribute::MessageEdit;
@@ -1117,17 +1098,15 @@ fn edit_with_empty_body_is_ignored() {
         vec![build_msg("orig-1", "before", &chat, false)],
     );
 
-    let wa_msg = wa::Message {
-        protocol_message: MessageField::some(wa::message::ProtocolMessage {
-            key: MessageField::some(wa::MessageKey {
-                id: Some("orig-1".to_string()),
-                ..Default::default()
-            }),
-            edited_message: MessageField::some(wa::Message::text("".to_string())),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
+    let wa_msg = build(|value: &mut wa::Message| {
+        value.protocol_message =
+            MessageField::some(build(|value: &mut wa::message::ProtocolMessage| {
+                value.key = MessageField::some(build(|value: &mut wa::MessageKey| {
+                    value.id = Some("orig-1".to_string());
+                }));
+                value.edited_message = MessageField::some(wa::Message::text("".to_string()));
+            }));
+    });
     let mut info = msg_info(
         &pn("15550000001"),
         &pn("15550000001"),
@@ -1147,16 +1126,16 @@ fn second_edit_overwrites_the_first() {
     let mut st = WhatsAppState::default();
     st.history
         .insert(chat.clone(), vec![build_msg("orig-1", "v1", &chat, false)]);
-    let edit_msg = |text: &str| wa::Message {
-        protocol_message: MessageField::some(wa::message::ProtocolMessage {
-            key: MessageField::some(wa::MessageKey {
-                id: Some("orig-1".to_string()),
-                ..Default::default()
-            }),
-            edited_message: MessageField::some(wa::Message::text(text.to_string())),
-            ..Default::default()
-        }),
-        ..Default::default()
+    let edit_msg = |text: &str| {
+        build(|value: &mut wa::Message| {
+            value.protocol_message =
+                MessageField::some(build(|value: &mut wa::message::ProtocolMessage| {
+                    value.key = MessageField::some(build(|value: &mut wa::MessageKey| {
+                        value.id = Some("orig-1".to_string());
+                    }));
+                    value.edited_message = MessageField::some(wa::Message::text(text.to_string()));
+                }));
+        })
     };
     let mut info = msg_info(
         &pn("15550000001"),
@@ -1459,15 +1438,14 @@ async fn history_sync_ingests_chats_oldest_to_newest_and_resolves_group_senders(
             "reply",
         ),
     ];
-    let dm = wa::Conversation {
-        id: "15550000002@s.whatsapp.net".to_string(),
-        name: None,
-        display_name: Some("Dm Contact".to_string()),
-        messages: dm_messages,
-        pinned: Some(1),
-        unread_count: Some(3),
-        ..Default::default()
-    };
+    let dm = build(|value: &mut wa::Conversation| {
+        value.id = "15550000002@s.whatsapp.net".to_string();
+        value.name = None;
+        value.display_name = Some("Dm Contact".to_string());
+        value.messages = dm_messages;
+        value.pinned = Some(1);
+        value.unread_count = Some(3);
+    });
 
     // Group chat: subject name, sender resolved from participant push name.
     let group_messages = vec![
@@ -1482,23 +1460,21 @@ async fn history_sync_ingests_chats_oldest_to_newest_and_resolves_group_senders(
         ),
         web_msg("111222333@g.us", None, "g-2", 2001, true, "own", "yes"),
     ];
-    let group_conv = wa::Conversation {
-        id: "111222333@g.us".to_string(),
-        name: Some("My Group".to_string()),
-        messages: group_messages,
-        ..Default::default()
-    };
+    let group_conv = build(|value: &mut wa::Conversation| {
+        value.id = "111222333@g.us".to_string();
+        value.name = Some("My Group".to_string());
+        value.messages = group_messages;
+    });
 
-    let pushnames = vec![wa::Pushname {
-        id: Some("15550000003@s.whatsapp.net".to_string()),
-        pushname: Some("Bob".to_string()),
-    }];
+    let pushnames = vec![build(|value: &mut wa::Pushname| {
+        value.id = Some("15550000003@s.whatsapp.net".to_string());
+        value.pushname = Some("Bob".to_string());
+    })];
 
-    let hs = wa::HistorySync {
-        conversations: vec![dm, group_conv],
-        pushnames,
-        ..Default::default()
-    };
+    let hs = build(|value: &mut wa::HistorySync| {
+        value.conversations = vec![dm, group_conv];
+        value.pushnames = pushnames;
+    });
 
     handle_history_sync(&hs, None, &state, &tx, Path::new("/tmp/wa_test_cache.json")).await;
     let s = state.read().await;
@@ -1555,11 +1531,10 @@ async fn history_sync_deduplicates_and_skips_empty_messages() {
         web_msg(chat_id, None, "dup-1", 1000, false, "Alice", "hello"),
         wa::HistorySyncMsg::default(),
     ];
-    let hs = wa::HistorySync {
-        conversations: vec![conversation(chat_id, messages)],
-        pushnames: vec![],
-        ..Default::default()
-    };
+    let hs = build(|value: &mut wa::HistorySync| {
+        value.conversations = vec![conversation(chat_id, messages)];
+        value.pushnames = vec![];
+    });
 
     handle_history_sync(&hs, None, &state, &tx, Path::new("/tmp/wa_test_cache.json")).await;
     let s = state.read().await;
@@ -1580,37 +1555,33 @@ async fn history_sync_persists_media_refs_for_on_demand_download() {
     let state: SharedState = Arc::new(RwLock::new(WhatsAppState::default()));
     let chat_id = "15550000004@s.whatsapp.net";
 
-    let img = wa::HistorySyncMsg {
-        message: MessageField::some(wa::WebMessageInfo {
-            key: MessageField::some(wa::MessageKey {
-                id: Some("wa-img-1".to_string()),
-                remote_jid: Some(chat_id.to_string()),
-                from_me: Some(false),
-                participant: None,
-            }),
-            message: MessageField::some(wa::Message {
-                image_message: MessageField::some(wa::message::ImageMessage {
-                    direct_path: Some("/v/t62.7118-24/12345_67890".into()),
-                    media_key: Some(vec![0, 1, 2, 3]),
-                    file_sha256: Some(vec![4, 5, 6, 7]),
-                    file_enc_sha256: Some(vec![8, 9, 10, 11]),
-                    file_length: Some(1024),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-            message_timestamp: Some(1000),
-            push_name: Some("Alice".to_string()),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
+    let img = build(|value: &mut wa::HistorySyncMsg| {
+        value.message = MessageField::some(build(|value: &mut wa::WebMessageInfo| {
+            value.key = MessageField::some(build(|value: &mut wa::MessageKey| {
+                value.id = Some("wa-img-1".to_string());
+                value.remote_jid = Some(chat_id.to_string());
+                value.from_me = Some(false);
+                value.participant = None;
+            }));
+            value.message = MessageField::some(build(|value: &mut wa::Message| {
+                value.image_message =
+                    MessageField::some(build(|value: &mut wa::message::ImageMessage| {
+                        value.direct_path = Some("/v/t62.7118-24/12345_67890".into());
+                        value.media_key = Some(vec![0, 1, 2, 3]);
+                        value.file_sha256 = Some(vec![4, 5, 6, 7]);
+                        value.file_enc_sha256 = Some(vec![8, 9, 10, 11]);
+                        value.file_length = Some(1024);
+                    }));
+            }));
+            value.message_timestamp = Some(1000);
+            value.push_name = Some("Alice".to_string());
+        }));
+    });
 
-    let hs = wa::HistorySync {
-        conversations: vec![conversation(chat_id, vec![img])],
-        pushnames: vec![],
-        ..Default::default()
-    };
+    let hs = build(|value: &mut wa::HistorySync| {
+        value.conversations = vec![conversation(chat_id, vec![img])];
+        value.pushnames = vec![];
+    });
 
     handle_history_sync(&hs, None, &state, &tx, Path::new("/tmp/wa_test_cache.json")).await;
 
@@ -1637,17 +1608,16 @@ async fn history_sync_replay_does_not_duplicate_cached_messages() {
     let chat_id = "15550000009@s.whatsapp.net";
     let cache = Path::new("/tmp/wa_test_cache.json");
 
-    let hs = wa::HistorySync {
-        conversations: vec![conversation(
+    let hs = build(|value: &mut wa::HistorySync| {
+        value.conversations = vec![conversation(
             chat_id,
             vec![
                 web_msg(chat_id, None, "wa-replay-1", 1000, false, "Alice", "hi"),
                 web_msg(chat_id, None, "wa-replay-2", 1001, false, "Alice", "again"),
             ],
-        )],
-        pushnames: vec![],
-        ..Default::default()
-    };
+        )];
+        value.pushnames = vec![];
+    });
 
     handle_history_sync(&hs, None, &state, &tx, cache).await;
     let chat = ChatId::WhatsApp(chat_id.to_string());
@@ -1721,37 +1691,33 @@ async fn cached_voice_note_gains_a_media_ref_on_resync() {
     // A later HistorySync re-delivers the same stanza with the full CDN
     // fields: the ref must be captured even though the message is already
     // cached.
-    let voice = wa::HistorySyncMsg {
-        message: MessageField::some(wa::WebMessageInfo {
-            key: MessageField::some(wa::MessageKey {
-                id: Some("wa-cached-audio".to_string()),
-                remote_jid: Some(chat_id.to_string()),
-                from_me: Some(false),
-                participant: None,
-            }),
-            message: MessageField::some(wa::Message {
-                audio_message: MessageField::some(wa::message::AudioMessage {
-                    direct_path: Some("/v/t62.7118-24/9876_54321/mp3".into()),
-                    media_key: Some(vec![0, 1, 2, 3]),
-                    file_sha256: Some(vec![4, 5, 6, 7]),
-                    file_enc_sha256: Some(vec![8, 9, 10, 11]),
-                    file_length: Some(4096),
-                    seconds: Some(12),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-            message_timestamp: Some(1000),
-            push_name: Some("Alice".to_string()),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    let hs = wa::HistorySync {
-        conversations: vec![conversation(chat_id, vec![voice])],
-        pushnames: vec![],
-        ..Default::default()
-    };
+    let voice = build(|value: &mut wa::HistorySyncMsg| {
+        value.message = MessageField::some(build(|value: &mut wa::WebMessageInfo| {
+            value.key = MessageField::some(build(|value: &mut wa::MessageKey| {
+                value.id = Some("wa-cached-audio".to_string());
+                value.remote_jid = Some(chat_id.to_string());
+                value.from_me = Some(false);
+                value.participant = None;
+            }));
+            value.message = MessageField::some(build(|value: &mut wa::Message| {
+                value.audio_message =
+                    MessageField::some(build(|value: &mut wa::message::AudioMessage| {
+                        value.direct_path = Some("/v/t62.7118-24/9876_54321/mp3".into());
+                        value.media_key = Some(vec![0, 1, 2, 3]);
+                        value.file_sha256 = Some(vec![4, 5, 6, 7]);
+                        value.file_enc_sha256 = Some(vec![8, 9, 10, 11]);
+                        value.file_length = Some(4096);
+                        value.seconds = Some(12);
+                    }));
+            }));
+            value.message_timestamp = Some(1000);
+            value.push_name = Some("Alice".to_string());
+        }));
+    });
+    let hs = build(|value: &mut wa::HistorySync| {
+        value.conversations = vec![conversation(chat_id, vec![voice])];
+        value.pushnames = vec![];
+    });
 
     handle_history_sync(&hs, None, &state, &tx, Path::new("/tmp/wa_test_cache.json")).await;
 
@@ -1769,17 +1735,15 @@ async fn cached_voice_note_gains_a_media_ref_on_resync() {
 
 #[test]
 fn image_media_ref_extracts_cdn_fields_and_skips_incomplete_images() {
-    let img = wa::Message {
-        image_message: MessageField::some(wa::message::ImageMessage {
-            direct_path: Some("/v/t62.7118-24/12345_67890".into()),
-            media_key: Some(vec![0, 1, 2, 3]),
-            file_sha256: Some(vec![4, 5, 6, 7]),
-            file_enc_sha256: Some(vec![8, 9, 10, 11]),
-            file_length: Some(1024),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
+    let img = build(|value: &mut wa::Message| {
+        value.image_message = MessageField::some(build(|value: &mut wa::message::ImageMessage| {
+            value.direct_path = Some("/v/t62.7118-24/12345_67890".into());
+            value.media_key = Some(vec![0, 1, 2, 3]);
+            value.file_sha256 = Some(vec![4, 5, 6, 7]);
+            value.file_enc_sha256 = Some(vec![8, 9, 10, 11]);
+            value.file_length = Some(1024);
+        }));
+    });
     let r = wa_media_ref(&img).expect("complete image yields a ref");
     assert_eq!(r.kind, MediaKind::Image);
     assert_eq!(r.direct_path, "/v/t62.7118-24/12345_67890");
@@ -1790,30 +1754,26 @@ fn image_media_ref_extracts_cdn_fields_and_skips_incomplete_images() {
     assert!(wa_media_ref(&text_message("hello")).is_none());
 
     // An image missing its direct path cannot be re-downloaded by reference.
-    let no_path = wa::Message {
-        image_message: MessageField::some(wa::message::ImageMessage {
-            media_key: Some(vec![0, 1, 2, 3]),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
+    let no_path = build(|value: &mut wa::Message| {
+        value.image_message = MessageField::some(build(|value: &mut wa::message::ImageMessage| {
+            value.media_key = Some(vec![0, 1, 2, 3]);
+        }));
+    });
     assert!(wa_media_ref(&no_path).is_none());
 }
 
 #[test]
 fn audio_media_ref_extracts_cdn_fields_for_voice_notes() {
-    let audio = wa::Message {
-        audio_message: MessageField::some(wa::message::AudioMessage {
-            direct_path: Some("/v/t62.7118-24/9876_5432/mp3".into()),
-            media_key: Some(vec![0, 1, 2, 3]),
-            file_sha256: Some(vec![4, 5, 6, 7]),
-            file_enc_sha256: Some(vec![8, 9, 10, 11]),
-            file_length: Some(4096),
-            ptt: Some(true),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
+    let audio = build(|value: &mut wa::Message| {
+        value.audio_message = MessageField::some(build(|value: &mut wa::message::AudioMessage| {
+            value.direct_path = Some("/v/t62.7118-24/9876_5432/mp3".into());
+            value.media_key = Some(vec![0, 1, 2, 3]);
+            value.file_sha256 = Some(vec![4, 5, 6, 7]);
+            value.file_enc_sha256 = Some(vec![8, 9, 10, 11]);
+            value.file_length = Some(4096);
+            value.ptt = Some(true);
+        }));
+    });
     let r = wa_media_ref(&audio).expect("complete audio yields a ref");
     assert!(matches!(r.kind, MediaKind::Audio { .. }));
     assert_eq!(r.direct_path, "/v/t62.7118-24/9876_5432/mp3");
@@ -1821,29 +1781,25 @@ fn audio_media_ref_extracts_cdn_fields_for_voice_notes() {
     assert_eq!(r.file_length, 4096);
 
     // An audio message missing its media key cannot be fetched later.
-    let no_key = wa::Message {
-        audio_message: MessageField::some(wa::message::AudioMessage {
-            direct_path: Some("/v/foo".into()),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
+    let no_key = build(|value: &mut wa::Message| {
+        value.audio_message = MessageField::some(build(|value: &mut wa::message::AudioMessage| {
+            value.direct_path = Some("/v/foo".into());
+        }));
+    });
     assert!(wa_media_ref(&no_key).is_none());
 }
 
 #[test]
 fn video_media_ref_extracts_cdn_fields_and_skips_incomplete_videos() {
-    let clip = wa::Message {
-        video_message: MessageField::some(wa::message::VideoMessage {
-            direct_path: Some("/v/t62.7166-24/11111_2222/mp4".into()),
-            media_key: Some(vec![0, 1, 2, 3]),
-            file_sha256: Some(vec![4, 5, 6, 7]),
-            file_enc_sha256: Some(vec![8, 9, 10, 11]),
-            file_length: Some(8192),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
+    let clip = build(|value: &mut wa::Message| {
+        value.video_message = MessageField::some(build(|value: &mut wa::message::VideoMessage| {
+            value.direct_path = Some("/v/t62.7166-24/11111_2222/mp4".into());
+            value.media_key = Some(vec![0, 1, 2, 3]);
+            value.file_sha256 = Some(vec![4, 5, 6, 7]);
+            value.file_enc_sha256 = Some(vec![8, 9, 10, 11]);
+            value.file_length = Some(8192);
+        }));
+    });
     let r = wa_media_ref(&clip).expect("complete video yields a ref");
     assert_eq!(r.kind, MediaKind::Video);
     assert_eq!(r.direct_path, "/v/t62.7166-24/11111_2222/mp4");
@@ -1853,143 +1809,128 @@ fn video_media_ref_extracts_cdn_fields_and_skips_incomplete_videos() {
     assert_eq!(r.file_length, 8192);
 
     // A video missing its direct path cannot be re-downloaded by reference.
-    let no_path = wa::Message {
-        video_message: MessageField::some(wa::message::VideoMessage {
-            media_key: Some(vec![0, 1, 2, 3]),
-            file_length: Some(8192),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
+    let no_path = build(|value: &mut wa::Message| {
+        value.video_message = MessageField::some(build(|value: &mut wa::message::VideoMessage| {
+            value.media_key = Some(vec![0, 1, 2, 3]);
+            value.file_length = Some(8192);
+        }));
+    });
     assert!(wa_media_ref(&no_path).is_none());
 }
 
 #[test]
 fn gif_and_ptv_refs_preserve_their_kind() {
-    let gif = wa::Message {
-        video_message: MessageField::some(wa::message::VideoMessage {
-            direct_path: Some("/v/gif.mp4".into()),
-            media_key: Some(vec![0, 1, 2, 3]),
-            file_sha256: Some(vec![4, 5, 6, 7]),
-            file_enc_sha256: Some(vec![8, 9, 10, 11]),
-            file_length: Some(2048),
-            gif_playback: Some(true),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
+    let gif = build(|value: &mut wa::Message| {
+        value.video_message = MessageField::some(build(|value: &mut wa::message::VideoMessage| {
+            value.direct_path = Some("/v/gif.mp4".into());
+            value.media_key = Some(vec![0, 1, 2, 3]);
+            value.file_sha256 = Some(vec![4, 5, 6, 7]);
+            value.file_enc_sha256 = Some(vec![8, 9, 10, 11]);
+            value.file_length = Some(2048);
+            value.gif_playback = Some(true);
+        }));
+    });
     let r = wa_media_ref(&gif).expect("complete GIF yields a ref");
     assert_eq!(r.kind, MediaKind::Gif);
     assert_eq!(r.direct_path, "/v/gif.mp4");
 
-    let ptv = wa::Message {
-        ptv_message: MessageField::some(wa::message::VideoMessage {
-            direct_path: Some("/v/note.mp4".into()),
-            media_key: Some(vec![1, 2, 3, 4]),
-            file_sha256: Some(vec![5, 6, 7, 8]),
-            file_enc_sha256: Some(vec![9, 10, 11, 12]),
-            file_length: Some(4096),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
+    let ptv = build(|value: &mut wa::Message| {
+        value.ptv_message = MessageField::some(build(|value: &mut wa::message::VideoMessage| {
+            value.direct_path = Some("/v/note.mp4".into());
+            value.media_key = Some(vec![1, 2, 3, 4]);
+            value.file_sha256 = Some(vec![5, 6, 7, 8]);
+            value.file_enc_sha256 = Some(vec![9, 10, 11, 12]);
+            value.file_length = Some(4096);
+        }));
+    });
     let r = wa_media_ref(&ptv).expect("complete PTV yields a ref");
     assert_eq!(r.kind, MediaKind::VideoNote);
     assert_eq!(r.direct_path, "/v/note.mp4");
 
     // A PTV missing its direct path cannot be re-downloaded by reference.
-    let incomplete_ptv = wa::Message {
-        ptv_message: MessageField::some(wa::message::VideoMessage {
-            media_key: Some(vec![1, 2, 3, 4]),
-            file_length: Some(4096),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
+    let incomplete_ptv = build(|value: &mut wa::Message| {
+        value.ptv_message = MessageField::some(build(|value: &mut wa::message::VideoMessage| {
+            value.media_key = Some(vec![1, 2, 3, 4]);
+            value.file_length = Some(4096);
+        }));
+    });
     assert!(wa_media_ref(&incomplete_ptv).is_none());
 }
 
 #[test]
 fn sticker_media_ref_extracts_cdn_fields_and_animation_kind() {
-    let sticker = wa::Message {
-        sticker_message: MessageField::some(wa::message::StickerMessage {
-            direct_path: Some("/v/sticker.webp".into()),
-            media_key: Some(vec![0, 1, 2, 3]),
-            file_sha256: Some(vec![4, 5, 6, 7]),
-            file_enc_sha256: Some(vec![8, 9, 10, 11]),
-            file_length: Some(512),
-            mimetype: Some("image/webp".into()),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
+    let sticker = build(|value: &mut wa::Message| {
+        value.sticker_message =
+            MessageField::some(build(|value: &mut wa::message::StickerMessage| {
+                value.direct_path = Some("/v/sticker.webp".into());
+                value.media_key = Some(vec![0, 1, 2, 3]);
+                value.file_sha256 = Some(vec![4, 5, 6, 7]);
+                value.file_enc_sha256 = Some(vec![8, 9, 10, 11]);
+                value.file_length = Some(512);
+                value.mimetype = Some("image/webp".into());
+            }));
+    });
     let r = wa_media_ref(&sticker).expect("complete sticker yields a ref");
     assert_eq!(r.kind, MediaKind::Sticker);
     assert_eq!(r.direct_path, "/v/sticker.webp");
     assert_eq!(r.file_length, 512);
 
-    let animated = wa::Message {
-        sticker_message: MessageField::some(wa::message::StickerMessage {
-            direct_path: Some("/v/animated.webp".into()),
-            media_key: Some(vec![0, 1, 2, 3]),
-            file_sha256: Some(vec![4, 5, 6, 7]),
-            file_enc_sha256: Some(vec![8, 9, 10, 11]),
-            file_length: Some(512),
-            is_animated: Some(true),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
+    let animated = build(|value: &mut wa::Message| {
+        value.sticker_message =
+            MessageField::some(build(|value: &mut wa::message::StickerMessage| {
+                value.direct_path = Some("/v/animated.webp".into());
+                value.media_key = Some(vec![0, 1, 2, 3]);
+                value.file_sha256 = Some(vec![4, 5, 6, 7]);
+                value.file_enc_sha256 = Some(vec![8, 9, 10, 11]);
+                value.file_length = Some(512);
+                value.is_animated = Some(true);
+            }));
+    });
     let r = wa_media_ref(&animated).expect("complete animated sticker yields a ref");
     assert_eq!(r.kind, MediaKind::AnimatedSticker);
 
     // A sticker missing its file hash cannot be decrypted later.
-    let incomplete = wa::Message {
-        sticker_message: MessageField::some(wa::message::StickerMessage {
-            direct_path: Some("/v/sticker.webp".into()),
-            media_key: Some(vec![0, 1, 2, 3]),
-            file_enc_sha256: Some(vec![8, 9, 10, 11]),
-            file_length: Some(512),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
+    let incomplete = build(|value: &mut wa::Message| {
+        value.sticker_message =
+            MessageField::some(build(|value: &mut wa::message::StickerMessage| {
+                value.direct_path = Some("/v/sticker.webp".into());
+                value.media_key = Some(vec![0, 1, 2, 3]);
+                value.file_enc_sha256 = Some(vec![8, 9, 10, 11]);
+                value.file_length = Some(512);
+            }));
+    });
     assert!(wa_media_ref(&incomplete).is_none());
 }
 
 #[test]
 fn handle_wa_media_classifies_gifs_ptv_and_stickers() {
-    let clip = wa::Message {
-        video_message: MessageField::some(wa::message::VideoMessage::default()),
-        ..Default::default()
-    };
+    let clip = build(|value: &mut wa::Message| {
+        value.video_message = MessageField::some(wa::message::VideoMessage::default());
+    });
     assert_eq!(handle_wa_media(&clip).unwrap().kind, MediaKind::Video);
 
-    let gif = wa::Message {
-        video_message: MessageField::some(wa::message::VideoMessage {
-            gif_playback: Some(true),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
+    let gif = build(|value: &mut wa::Message| {
+        value.video_message = MessageField::some(build(|value: &mut wa::message::VideoMessage| {
+            value.gif_playback = Some(true);
+        }));
+    });
     assert_eq!(handle_wa_media(&gif).unwrap().kind, MediaKind::Gif);
 
-    let ptv = wa::Message {
-        ptv_message: MessageField::some(wa::message::VideoMessage::default()),
-        ..Default::default()
-    };
+    let ptv = build(|value: &mut wa::Message| {
+        value.ptv_message = MessageField::some(wa::message::VideoMessage::default());
+    });
     assert_eq!(handle_wa_media(&ptv).unwrap().kind, MediaKind::VideoNote);
 
-    let sticker =
-        |is_animated: Option<bool>, is_lottie: Option<bool>, mimetype: &str| wa::Message {
-            sticker_message: MessageField::some(wa::message::StickerMessage {
-                mimetype: Some(mimetype.into()),
-                is_animated,
-                is_lottie,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
+    let sticker = |is_animated: Option<bool>, is_lottie: Option<bool>, mimetype: &str| {
+        build(|value: &mut wa::Message| {
+            value.sticker_message =
+                MessageField::some(build(|value: &mut wa::message::StickerMessage| {
+                    value.mimetype = Some(mimetype.into());
+                    value.is_animated = is_animated;
+                    value.is_lottie = is_lottie;
+                }));
+        })
+    };
 
     assert_eq!(
         handle_wa_media(&sticker(None, None, "image/webp"))
@@ -2050,18 +1991,16 @@ fn a_stored_video_ref_downloads_as_a_video() {
 
 #[test]
 fn audio_duration_is_captured_from_voice_note_seconds() {
-    let audio = wa::Message {
-        audio_message: MessageField::some(wa::message::AudioMessage {
-            direct_path: Some("/v/audio".into()),
-            media_key: Some(vec![1, 2, 3]),
-            file_sha256: Some(vec![4, 5, 6]),
-            file_enc_sha256: Some(vec![7, 8, 9]),
-            file_length: Some(2048),
-            seconds: Some(42),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
+    let audio = build(|value: &mut wa::Message| {
+        value.audio_message = MessageField::some(build(|value: &mut wa::message::AudioMessage| {
+            value.direct_path = Some("/v/audio".into());
+            value.media_key = Some(vec![1, 2, 3]);
+            value.file_sha256 = Some(vec![4, 5, 6]);
+            value.file_enc_sha256 = Some(vec![7, 8, 9]);
+            value.file_length = Some(2048);
+            value.seconds = Some(42);
+        }));
+    });
     let media = handle_wa_media(&audio).expect("audio yields media");
     assert_eq!(
         media.kind,
@@ -2160,10 +2099,9 @@ fn outbound_image_message_maps_cdn_fields_and_context() {
         sample_cdn(),
         "pic.jpg",
         Some("caption"),
-        Some(wa::ContextInfo {
-            stanza_id: Some("stanza-1".into()),
-            ..Default::default()
-        }),
+        Some(build(|value: &mut wa::ContextInfo| {
+            value.stanza_id = Some("stanza-1".into());
+        })),
     )
     .unwrap();
     let im = msg.image_message.as_option().unwrap();
@@ -2743,10 +2681,9 @@ fn inbound_reply_metadata_stays_paired_with_its_author() {
     let quote = |id: &str| {
         wa::Message::text_with_context(
             "reply",
-            wa::ContextInfo {
-                stanza_id: Some(id.to_string()),
-                ..Default::default()
-            },
+            build(|value: &mut wa::ContextInfo| {
+                value.stanza_id = Some(id.to_string());
+            }),
         )
     };
 
@@ -3134,17 +3071,15 @@ fn edit_inbound(chat: &Jid, id: &str, text: &str) -> InboundMessage {
     let mut info = msg_info(chat, chat, "Alice", id, false);
     info.edit = EditAttribute::MessageEdit;
     InboundMessage::builder()
-        .message(Arc::new(wa::Message {
-            protocol_message: MessageField::some(wa::message::ProtocolMessage {
-                key: MessageField::some(wa::MessageKey {
-                    id: Some(id.to_string()),
-                    ..Default::default()
-                }),
-                edited_message: MessageField::some(wa::Message::text(text.to_string())),
-                ..Default::default()
-            }),
-            ..Default::default()
-        }))
+        .message(Arc::new(build(|value: &mut wa::Message| {
+            value.protocol_message =
+                MessageField::some(build(|value: &mut wa::message::ProtocolMessage| {
+                    value.key = MessageField::some(build(|value: &mut wa::MessageKey| {
+                        value.id = Some(id.to_string());
+                    }));
+                    value.edited_message = MessageField::some(wa::Message::text(text.to_string()));
+                }));
+        })))
         .info(Arc::new(info))
         .build()
 }
@@ -3326,7 +3261,7 @@ async fn clearing_a_chat_reports_every_message_it_drops() {
                 .jid(pn("15550000008"))
                 .delete_starred(false)
                 .delete_media(false)
-                .timestamp(chrono::Utc::now())
+                .timestamp(ts_millis(chrono::Utc::now().timestamp_millis()))
                 .action(Box::new(wa::sync_action_value::ClearChatAction::default()))
                 .from_full_sync(false)
                 .build(),
@@ -3392,7 +3327,7 @@ async fn delete_for_me_removes_and_reports_only_the_target_message() {
                 .chat_jid(pn("15550000008"))
                 .message_id("m-2".to_string())
                 .from_me(false)
-                .timestamp(chrono::Utc::now())
+                .timestamp(ts_millis(chrono::Utc::now().timestamp_millis()))
                 .action(Box::new(
                     wa::sync_action_value::DeleteMessageForMeAction::default(),
                 ))
@@ -3447,7 +3382,7 @@ async fn presence_updates_the_status_label_without_touching_recency() {
         &Arc::new(Event::Presence(
             PresenceUpdate::builder()
                 .from(pn("15550000008"))
-                .unavailable(false)
+                .status(PresenceStatus::Available)
                 .build(),
         )),
         &client,
@@ -3483,8 +3418,8 @@ async fn presence_updates_the_status_label_without_touching_recency() {
         &Arc::new(Event::Presence(
             PresenceUpdate::builder()
                 .from(pn("15550000008"))
-                .unavailable(true)
-                .last_seen(chrono::Utc.timestamp_opt(900, 0).unwrap())
+                .status(PresenceStatus::Unavailable)
+                .last_seen(ts_millis(900_000))
                 .build(),
         )),
         &client,
@@ -3521,11 +3456,12 @@ async fn a_mute_marks_the_visible_chat_row() {
         &Arc::new(Event::MuteUpdate(
             MuteUpdate::builder()
                 .jid(pn("15550000008"))
-                .timestamp(chrono::Utc::now())
-                .action(Box::new(wa::sync_action_value::MuteAction {
-                    muted: Some(true),
-                    ..Default::default()
-                }))
+                .timestamp(ts_millis(chrono::Utc::now().timestamp_millis()))
+                .action(Box::new(build(
+                    |value: &mut wa::sync_action_value::MuteAction| {
+                        value.muted = Some(true);
+                    },
+                )))
                 .from_full_sync(false)
                 .build(),
         )),
