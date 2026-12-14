@@ -1,6 +1,77 @@
 #!/bin/sh
 set -eu
 
+# A release tag and the crate version must agree before anything leaves the
+# machine. Git feeds this hook one line per pushed ref:
+#
+#   <local ref> SP <local sha> SP <remote ref> SP <remote sha> LF
+#
+# For a branch push we look at the tags pointing at the pushed commit (the
+# latest commit of that branch); for a tag push we look at the pushed tag
+# itself. The compared version is the [package] version in the pushed commit's
+# Cargo.toml, so re-pushing an old release tag stays valid even when HEAD has
+# moved on to a newer version.
+package_version() {
+	git show "$1:Cargo.toml" | awk '
+		/^\[/ { in_package = ($0 == "[package]") }
+		in_package && /^version[[:space:]]*=/ {
+			gsub(/^version[[:space:]]*=[[:space:]]*"/, "")
+			sub(/".*/, "")
+			print
+			exit
+		}
+	'
+}
+
+# $1 = commit, $2 = tag name when validating a tag push (empty for branches).
+check_version() {
+	commit=$1
+	pushed_tag=$2
+
+	version=$(package_version "$commit")
+	if [ -z "$version" ]; then
+		echo "pre-push: cannot read [package] version from Cargo.toml at $commit" >&2
+		exit 1
+	fi
+
+	if [ -n "$pushed_tag" ]; then
+		if [ "${pushed_tag#v}" != "$version" ]; then
+			echo "pre-push: tag '$pushed_tag' does not match Cargo.toml version '$version'" >&2
+			echo "pre-push: bump [package] version or retag the commit before pushing" >&2
+			exit 1
+		fi
+		return
+	fi
+
+	for tag in $(git tag --points-at "$commit"); do
+		if [ "${tag#v}" != "$version" ]; then
+			echo "pre-push: tag '$tag' on $commit does not match Cargo.toml version '$version'" >&2
+			echo "pre-push: bump [package] version or retag the commit before pushing" >&2
+			exit 1
+		fi
+	done
+}
+
+# Read the ref list directly from stdin (no pipe: a subshell would swallow the
+# exit status of a failed check).
+while read -r local_ref local_sha _remote_ref _remote_sha; do
+	# Deleting a remote ref has no local sha to validate.
+	case "$local_ref" in
+	"(delete)" | "") continue ;;
+	esac
+	case "$local_sha" in
+	*[!0]*) ;;
+	*) continue ;;
+	esac
+
+	commit=$(git rev-parse --verify --quiet "$local_sha^{commit}") || continue
+
+	case "$local_ref" in
+	refs/tags/*) check_version "$commit" "${local_ref#refs/tags/}" ;;
+	*) check_version "$commit" "" ;;
+	esac
+done
+
 cargo fmt --all -- --check
 cargo test --locked --all-targets
 cargo clippy --locked --all-targets --all-features -- -D warnings
