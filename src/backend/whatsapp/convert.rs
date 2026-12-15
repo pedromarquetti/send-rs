@@ -49,7 +49,7 @@ pub(super) fn to_senders_msg(
             .filter(|c| !c.trim().is_empty())
             .unwrap_or_else(|| format!("{}, click to show", media.kind.label()).into())
     } else {
-        Text::from(msg.get_base_message().text_content().unwrap_or(""))
+        Text::from_markup(msg.get_base_message().text_content().unwrap_or(""))
     };
 
     // INFO: view stanza definition in reply_stanza_id function docs

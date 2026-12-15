@@ -1,4 +1,5 @@
 /// The mock provider is used for testing and demo mode.
+pub mod markup;
 pub mod mock;
 pub mod telegram;
 pub mod text;

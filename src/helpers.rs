@@ -3,7 +3,7 @@ use std::time::SystemTime;
 use qrcode::{QrCode, render::unicode::Dense1x2};
 use ratatui::{layout::Flex, prelude::*};
 
-use crate::backend::MessageAction;
+use crate::backend::{MessageAction, Text, TextSpan, TextStyle};
 
 /// Relative "x ago" label for an epoch-seconds timestamp. Accepts any integer
 /// unix-time type (`i32`, `i64`, …) so both backends share one implementation.
@@ -103,9 +103,33 @@ pub fn render_qr(payload: &str) -> String {
     }
 }
 
+/// A contiguous run of characters sharing one provider-neutral text style.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StyledRun {
+    pub text: String,
+    pub style: TextStyle,
+}
+
+/// One wrapped visual line, preserving styles and whether a word was truncated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrappedChunk {
+    pub spans: Vec<StyledRun>,
+    pub truncated: bool,
+}
+
 /// Word-wraps a text line into chunks that fit within `max_width` characters.
 /// Words exceeding the limit are truncated and get `…` appended.
 pub fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
+    wrap_styled(&Text::new(text), max_width)
+        .into_iter()
+        .map(|chunk| chunk.spans.into_iter().map(|run| run.text).collect())
+        .collect()
+}
+
+/// Word-wrap a single styled line, preserving each character's style across
+/// wraps, collapsed whitespace, and truncated long words.
+pub fn wrap_styled(text: &Text, max_width: usize) -> Vec<WrappedChunk> {
+    let chars = styled_chars(text);
     if max_width == 0 {
         return vec![text.to_string()];
     }

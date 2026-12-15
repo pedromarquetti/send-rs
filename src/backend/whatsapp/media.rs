@@ -189,7 +189,7 @@ pub(super) fn handle_wa_media(msg: &WaMessage) -> Option<MessageMedia> {
         return None;
     };
 
-    let caption = base.get_caption().map(Text::from);
+    let caption = base.get_caption().map(Text::from_markup);
 
     let file_name = base
         .document_message

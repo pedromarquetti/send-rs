@@ -29,7 +29,7 @@ use super::sync::{
 };
 use crate::backend::{
     BackendError, BackendEvent, Chat, ChatId, MediaKind, Message, MessageAction, MessageId,
-    MessageMedia, Messenger,
+    MessageMedia, Messenger, TextSpan, TextStyle,
 };
 use std::time::Duration;
 use whatsapp_rust::PresenceStatus;
@@ -934,6 +934,125 @@ fn edit_rewrites_stored_message_via_protocol_message() {
 }
 
 #[test]
+fn edit_parses_whatsapp_markup_into_styled_text() {
+    let chat = ChatId::jid_to_chat_id("15550000001@s.whatsapp.net");
+    let mut st = WhatsAppState::default();
+    st.history.insert(
+        chat.clone(),
+        vec![build_msg("orig-1", "before", &chat, false)],
+    );
+
+    let wa_msg = build(|value: &mut wa::Message| {
+        value.protocol_message =
+            MessageField::some(build(|value: &mut wa::message::ProtocolMessage| {
+                value.key = MessageField::some(build(|value: &mut wa::MessageKey| {
+                    value.id = Some("orig-1".to_string());
+                }));
+                value.edited_message =
+                    MessageField::some(wa::Message::text("*new* _look_".to_string()));
+            }));
+    });
+    let mut info = msg_info(
+        &pn("15550000001"),
+        &pn("15550000001"),
+        "Alice",
+        "orig-1",
+        false,
+    );
+    info.edit = EditAttribute::MessageEdit;
+
+    let updated = st
+        .apply_message_edit(&chat, &info, &wa_msg)
+        .expect("existing target must be edited");
+    assert_eq!(updated.text.plain(), "new look");
+    assert_eq!(
+        updated.text.spans(),
+        &[
+            TextSpan {
+                start: 0,
+                end: 3,
+                style: TextStyle {
+                    bold: true,
+                    ..TextStyle::default()
+                },
+            },
+            TextSpan {
+                start: 4,
+                end: 8,
+                style: TextStyle {
+                    italic: true,
+                    ..TextStyle::default()
+                },
+            },
+        ]
+    );
+    assert_eq!(st.history[&chat][0].text, updated.text);
+}
+
+#[test]
+fn deferred_edits_keep_parsed_styles_until_the_base_arrives() {
+    let chat = ChatId::jid_to_chat_id("15550000001@s.whatsapp.net");
+    let mut st = WhatsAppState::default();
+    let wa_msg = build(|value: &mut wa::Message| {
+        value.protocol_message =
+            MessageField::some(build(|value: &mut wa::message::ProtocolMessage| {
+                value.key = MessageField::some(build(|value: &mut wa::MessageKey| {
+                    value.id = Some("late-1".to_string());
+                }));
+                value.edited_message =
+                    MessageField::some(wa::Message::text("*later* ~edit~".to_string()));
+            }));
+    });
+    let mut info = msg_info(
+        &pn("15550000001"),
+        &pn("15550000001"),
+        "Alice",
+        "late-1",
+        false,
+    );
+    info.edit = EditAttribute::MessageEdit;
+
+    assert!(st.apply_message_edit(&chat, &info, &wa_msg).is_none());
+    let pending = st
+        .pending_edits
+        .get(&(MessageId("late-1".into()), chat.clone()))
+        .expect("edit is deferred until its base arrives")
+        .clone();
+    assert_eq!(pending.plain(), "later edit");
+    assert_eq!(
+        pending.spans(),
+        &[
+            TextSpan {
+                start: 0,
+                end: 5,
+                style: TextStyle {
+                    bold: true,
+                    ..TextStyle::default()
+                },
+            },
+            TextSpan {
+                start: 6,
+                end: 10,
+                style: TextStyle {
+                    strikethrough: true,
+                    ..TextStyle::default()
+                },
+            },
+        ]
+    );
+
+    st.history.insert(
+        chat.clone(),
+        vec![build_msg("late-1", "original", &chat, false)],
+    );
+    let applied = st.apply_deferred_edits(&chat);
+    assert_eq!(applied.len(), 1);
+    assert_eq!(applied[0].text.plain(), "later edit");
+    assert_eq!(applied[0].text.spans(), pending.spans());
+    assert!(st.pending_edits.is_empty());
+}
+
+#[test]
 fn edit_rewrites_stored_message_via_top_level_edited_message() {
     let chat = ChatId::jid_to_chat_id("15550000001@s.whatsapp.net");
     let mut st = WhatsAppState::default();
@@ -1314,6 +1433,104 @@ fn normalize_inbound_detects_from_me_and_unknown() {
 }
 
 #[test]
+fn inbound_whatsapp_markup_is_parsed_into_styled_text() {
+    let state = WhatsAppState::default();
+    let chat = pn("15551234567");
+    let info = msg_info(&chat, &chat, "Alice", "formatted-1", false);
+    let msg = to_senders_msg(
+        ChatId::jid_to_chat_id(&chat.to_string()),
+        &info,
+        &text_message("*bold* _italic_ ~strike~ `code`"),
+        &state,
+    );
+
+    assert_eq!(msg.text.plain(), "bold italic strike code");
+    assert_eq!(
+        msg.text.spans(),
+        &[
+            TextSpan {
+                start: 0,
+                end: 4,
+                style: TextStyle {
+                    bold: true,
+                    ..TextStyle::default()
+                },
+            },
+            TextSpan {
+                start: 5,
+                end: 11,
+                style: TextStyle {
+                    italic: true,
+                    ..TextStyle::default()
+                },
+            },
+            TextSpan {
+                start: 12,
+                end: 18,
+                style: TextStyle {
+                    strikethrough: true,
+                    ..TextStyle::default()
+                },
+            },
+            TextSpan {
+                start: 19,
+                end: 23,
+                style: TextStyle {
+                    code: true,
+                    ..TextStyle::default()
+                },
+            },
+        ]
+    );
+}
+
+#[test]
+fn media_caption_markup_is_parsed_into_styled_text() {
+    let image = build(|value: &mut wa::Message| {
+        value.image_message = MessageField::some(build(|value: &mut wa::message::ImageMessage| {
+            value.caption = Some("look *here*".to_string());
+        }));
+    });
+    let media = handle_wa_media(&image).expect("image yields media");
+    let caption = media.caption.clone().expect("caption is present");
+    assert_eq!(caption.plain(), "look here");
+    assert_eq!(
+        caption.spans(),
+        &[TextSpan {
+            start: 5,
+            end: 9,
+            style: TextStyle {
+                bold: true,
+                ..TextStyle::default()
+            },
+        }]
+    );
+
+    let state = WhatsAppState::default();
+    let chat = pn("15551234567");
+    let info = msg_info(&chat, &chat, "Alice", "caption-1", false);
+    let msg = to_senders_msg(
+        ChatId::jid_to_chat_id(&chat.to_string()),
+        &info,
+        &image,
+        &state,
+    );
+    assert_eq!(msg.text, caption);
+
+    let no_caption = build(|value: &mut wa::Message| {
+        value.image_message = MessageField::some(wa::message::ImageMessage::default());
+    });
+    assert!(handle_wa_media(&no_caption).unwrap().caption.is_none());
+    let msg = to_senders_msg(
+        ChatId::jid_to_chat_id(&chat.to_string()),
+        &info,
+        &no_caption,
+        &state,
+    );
+    assert_eq!(msg.text, "Image, click to show");
+}
+
+#[test]
 fn own_chat_id_rewrites_self_lid_messages_to_own_pn() {
     let own_pn = Jid::pn("15551234567");
     let own_lid = Jid::lid("123456789012345");
@@ -1387,6 +1604,31 @@ fn whatsapp_state_round_trips_through_json() {
             .len(),
         1
     );
+}
+
+#[test]
+fn styled_whatsapp_message_round_trips_through_cache_json() {
+    let chat = ChatId::WhatsApp("15551234567@s.whatsapp.net".to_string());
+    let jid = pn("15551234567");
+    let mut state = WhatsAppState::default();
+    let inbound = to_senders_msg(
+        chat.clone(),
+        &msg_info(&jid, &jid, "Alice", "styled-1", false),
+        &text_message("*bold* _italic_ ~strike~ `code`"),
+        &state,
+    );
+    let expected = inbound.text.clone();
+    assert_eq!(expected.plain(), "bold italic strike code");
+    assert_eq!(expected.spans().len(), 4);
+    state.history.insert(chat.clone(), vec![inbound]);
+
+    let encoded = serde_json::to_string(&state).unwrap();
+    let restored: WhatsAppState = serde_json::from_str(&encoded).unwrap();
+    let restored_text = &restored.history[&chat][0].text;
+    assert_eq!(restored_text, &expected);
+    assert_eq!(restored_text.plain(), "bold italic strike code");
+    assert_eq!(restored_text.spans(), expected.spans());
+    assert_eq!(serde_json::to_string(&restored).unwrap(), encoded);
 }
 
 #[test]

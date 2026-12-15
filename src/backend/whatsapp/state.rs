@@ -410,7 +410,7 @@ impl WhatsAppState {
             .map(|id| MessageId(id.to_string()))
             .unwrap_or_else(|| MessageId(info.id.to_string()));
 
-        let new_text = Text::from(
+        let new_text = Text::from_markup(
             wa_msg
                 .protocol_message
                 .as_option()
