@@ -334,7 +334,7 @@ impl Notifier {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::{MediaKind, MessageId, MessageMedia};
+    use crate::backend::{MediaKind, MessageId, MessageMedia, Text};
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
@@ -579,6 +579,26 @@ mod tests {
         .expect("still notified");
 
         assert_eq!(notice.body, "");
+    }
+
+    #[test]
+    fn notification_bodies_are_plain_text_without_markup() {
+        let mut styled = message(ChatId::Telegram(1), "Alice", "");
+        styled.text = Text::from_markup("*bold* _italic_ ~gone~");
+
+        let notice = to_notice(&styled, Provider::Telegram, "Alice", false).expect("notified");
+        assert_eq!(notice.body, "bold italic gone");
+
+        let captioned = with_media(
+            message(ChatId::Telegram(1), "Alice", ""),
+            MessageMedia {
+                kind: MediaKind::Image,
+                caption: Some(Text::from_markup("`code` ~sunset~")),
+                file_name: None,
+            },
+        );
+        let notice = to_notice(&captioned, Provider::Telegram, "Alice", false).expect("notified");
+        assert_eq!(notice.body, "Image: code sunset");
     }
 
     #[test]

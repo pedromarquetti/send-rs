@@ -1,10 +1,12 @@
+use ratatui::prelude::*;
 use ratatui::widgets::{Block, Clear, Paragraph};
-use ratatui::{prelude::*, widgets};
 use std::fmt::Debug;
 use std::time::Instant;
 
-use crate::backend::{ChatId, Message, MessageAction, MessageId, OutboundMessage};
-use crate::helpers::{calc_height, popup_area, wrap_text};
+use crate::backend::{ChatId, Message, MessageAction, MessageId, OutboundMessage, Text};
+use crate::helpers::{
+    apply_text_style, calc_height, popup_area, styled_lines, wrap_styled, wrap_text,
+};
 use crate::tui::chat::chat_widget::format_timestamp;
 use crate::tui::image::{ImageWidget, ImageWidgetState, VideoWidget, VideoWidgetState};
 use crate::tui::player::{PlayState, PlaybackState};
@@ -356,12 +358,12 @@ impl StatefulWidget for &mut PopUp {
                     {
                         content_lines.push(Line::from(Span::raw("")));
 
-                        for text_line in caption.plain().lines() {
-                            let chunks = wrap_text(text_line, content_width);
-                            for chunk in chunks {
-                                content_lines.push(Line::from(Span::raw(chunk)));
-                            }
-                        }
+                        content_lines.extend(styled_wrapped_lines(
+                            caption,
+                            content_width,
+                            Style::default(),
+                            "",
+                        ));
                     }
                 }
 
@@ -379,32 +381,22 @@ impl StatefulWidget for &mut PopUp {
                         Style::default().fg(Color::DarkGray),
                     )));
 
-                    for text_line in reply.text.plain().lines() {
-                        let chunks = wrap_text(text_line, content_width);
-                        for chunk in chunks {
-                            content_lines.push(Line::from(Span::styled(
-                                format!("    {chunk}"),
-                                Style::default().fg(Color::DarkGray),
-                            )));
-                        }
-                    }
+                    content_lines.extend(styled_wrapped_lines(
+                        &reply.text,
+                        content_width,
+                        Style::default().fg(Color::DarkGray),
+                        "    ",
+                    ));
                     content_lines.push(Line::from(Span::raw("")));
                 }
 
                 if msg.media.is_none() {
-                    for text_line in msg.text.plain().lines() {
-                        let chunks = wrap_text(text_line, content_width);
-                        if chunks.is_empty() {
-                            content_lines.push(Line::from(Span::raw("")));
-                        } else {
-                            for chunk in chunks {
-                                content_lines.push(Line::from(Span::raw(chunk)));
-                            }
-                        }
-                    }
-
-                    if msg.text.is_empty() {
+                    let body_lines =
+                        styled_wrapped_lines(&msg.text, content_width, Style::default(), "");
+                    if body_lines.is_empty() {
                         content_lines.push(Line::from(Span::raw("")));
+                    } else {
+                        content_lines.extend(body_lines);
                     }
                 }
 
@@ -487,9 +479,14 @@ impl StatefulWidget for &mut PopUp {
                     .and_then(|media| media.caption.as_ref())
                     .filter(|caption| !caption.trim().is_empty())
                 {
-                    Paragraph::new(caption.plain().to_string())
+                    let caption_lines = styled_wrapped_lines(
+                        caption,
+                        split_hor[1].width as usize,
+                        Style::default(),
+                        "",
+                    );
+                    Paragraph::new(caption_lines)
                         .scroll((state.scroll_idx as u16, 0))
-                        .wrap(widgets::Wrap { trim: false })
                         .render(split_hor[1], buf);
                 }
 
@@ -567,9 +564,14 @@ impl StatefulWidget for &mut PopUp {
                     .and_then(|media| media.caption.as_ref())
                     .filter(|caption| !caption.trim().is_empty())
                 {
-                    Paragraph::new(caption.plain().to_string())
+                    let caption_lines = styled_wrapped_lines(
+                        caption,
+                        split_hor[1].width as usize,
+                        Style::default(),
+                        "",
+                    );
+                    Paragraph::new(caption_lines)
                         .scroll((state.scroll_idx as u16, 0))
-                        .wrap(widgets::Wrap { trim: false })
                         .render(split_hor[1], buf);
                 }
 
@@ -687,7 +689,13 @@ impl StatefulWidget for &mut PopUp {
                     .and_then(|media| media.caption.as_ref())
                     .filter(|caption| !caption.trim().is_empty())
                 {
-                    Paragraph::new(caption_line.plain().to_string())
+                    let caption_lines = styled_wrapped_lines(
+                        caption_line,
+                        split_hor[1].width as usize,
+                        Style::default(),
+                        "",
+                    );
+                    Paragraph::new(caption_lines)
                         // TODO: add universal scrollbar + scroll limits for captions
                         // in media:
                         // 1. currently the user can scroll more than the actual
@@ -695,7 +703,6 @@ impl StatefulWidget for &mut PopUp {
                         // 2. The user should have a visual representation of how far
                         //    he has scrolled, maybe make a local wrapper widget?
                         .scroll((state.scroll_idx as u16, 0))
-                        .wrap(widgets::Wrap { trim: false })
                         .render(split_hor[1], buf);
                 }
 
@@ -752,6 +759,35 @@ fn progress_strip(ratio: f64, width: usize) -> String {
     let filled = (bar_width as f64 * ratio).round() as usize;
     let empty = bar_width.saturating_sub(filled);
     format!("  {}{}", "█".repeat(filled), "░".repeat(empty))
+}
+
+/// Split styled text into lines, wrap each line to the available width and
+/// apply the base tone plus formatting. `width` is the total line width;
+/// `indent` is prefixed to every visual line and counts against the wrap width.
+fn styled_wrapped_lines(
+    text: &Text,
+    width: usize,
+    base: Style,
+    indent: &str,
+) -> Vec<Line<'static>> {
+    let wrap_width = width.saturating_sub(indent.chars().count());
+    let mut lines = Vec::new();
+    for text_line in styled_lines(text) {
+        for chunk in wrap_styled(&text_line, wrap_width) {
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            if !indent.is_empty() {
+                spans.push(Span::styled(indent.to_string(), base));
+            }
+            spans.extend(
+                chunk
+                    .spans
+                    .into_iter()
+                    .map(|run| Span::styled(run.text, apply_text_style(base, run.style))),
+            );
+            lines.push(Line::from(spans));
+        }
+    }
+    lines
 }
 
 /// `[1] Reply [2] Edit ...` action bar shared by the Message and Image popups.

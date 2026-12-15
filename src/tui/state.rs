@@ -2389,7 +2389,9 @@ mod tests {
     use super::*;
     use crate::audio::MicCapture;
     use crate::backend::mock::MockMessenger;
-    use crate::backend::{MediaKind, Message, MessageAction, MessageId, MessageMedia, Messenger};
+    use crate::backend::{
+        MediaKind, Message, MessageAction, MessageId, MessageMedia, Messenger, ReplyContext,
+    };
     use crate::config::KeymapConfig;
     use crate::tui::image::{ImageWidgetState, VideoWidgetState};
     use crate::tui::player::{PlayKey, PlayState, PlayTrack, PlaybackState};
@@ -2397,6 +2399,7 @@ mod tests {
     use ratatui::buffer::Buffer;
     use ratatui::crossterm::event::{KeyCode, KeyEvent};
     use ratatui::layout::Rect;
+    use ratatui::style::Modifier;
     use ratatui::widgets::StatefulWidget;
     use ratatui_image::picker::Picker;
     use std::sync::Arc;
@@ -6049,6 +6052,20 @@ mod tests {
         }
     }
 
+    /// Find the first cell of `needle` on a rendered row.
+    fn find_cell(buf: &Buffer, area: Rect, needle: &str) -> Option<(u16, u16)> {
+        for y in area.top()..area.bottom() {
+            let row: String = (area.left()..area.right())
+                .map(|x| buf[(x, y)].symbol())
+                .collect();
+            if let Some(byte_idx) = row.find(needle) {
+                let x = area.left() + row[..byte_idx].chars().count() as u16;
+                return Some((x, y));
+            }
+        }
+        None
+    }
+
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::from(code)
     }
@@ -6582,6 +6599,167 @@ mod tests {
         (&mut PopUp::new(tag, 0)).render(area, &mut buf, &mut popup);
         let rendered: String = buf.content.iter().map(|c| c.symbol()).collect();
         assert!(!rendered.contains("⚠"), "no error note without a failure");
+    }
+
+    #[tokio::test]
+    async fn message_popup_renders_styled_body_and_reply() {
+        let mut msg = image_message();
+        msg.media = None;
+        msg.text = Text::from_markup("*bold* and _italic_ and ~gone~");
+        msg.reply_ctx = Some(ReplyContext {
+            id: MessageId::from("original"),
+            sender: "Bob".into(),
+            text: Text::from_markup("~old~ reply"),
+            timestamp: 90,
+        });
+        let mut popup = PopupState {
+            popup_type: PopupKind::Message(msg),
+            prev_focus: Focus::Chat,
+            scroll_idx: 0,
+            focused: true,
+        };
+
+        let area = Rect::new(0, 0, 80, 24);
+        let mut buf = Buffer::empty(area);
+        let tag = app_state().await.chat_state.get_tag().unwrap_or("");
+        (&mut PopUp::new(tag, 0)).render(area, &mut buf, &mut popup);
+
+        let rendered: String = buf.content.iter().map(|c| c.symbol()).collect();
+        assert!(rendered.contains("bold and italic and gone"), "{rendered}");
+        assert!(rendered.contains("old reply"), "{rendered}");
+        for marker in ['*', '_', '~'] {
+            assert!(
+                !rendered.contains(marker),
+                "markup marker {marker:?} leaked"
+            );
+        }
+
+        let (x, y) = find_cell(&buf, area, "bold").expect("body text missing");
+        assert!(buf[(x, y)].modifier.contains(Modifier::BOLD));
+        let (x, y) = find_cell(&buf, area, "italic").expect("body text missing");
+        assert!(buf[(x, y)].modifier.contains(Modifier::ITALIC));
+        let (x, y) = find_cell(&buf, area, "gone").expect("body text missing");
+        assert!(buf[(x, y)].modifier.contains(Modifier::CROSSED_OUT));
+
+        let (x, y) = find_cell(&buf, area, "old").expect("reply text missing");
+        assert!(buf[(x, y)].modifier.contains(Modifier::CROSSED_OUT));
+        assert_eq!(buf[(x, y)].fg, Color::DarkGray);
+        for dx in 1..=4 {
+            assert_eq!(
+                buf[(x - dx, y)].symbol(),
+                " ",
+                "reply text must keep its four-space indent"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn message_popup_renders_styled_media_caption() {
+        let mut msg = image_message();
+        msg.media.as_mut().unwrap().caption = Some(Text::from_markup("A *bright* sunset"));
+        let mut popup = PopupState {
+            popup_type: PopupKind::Message(msg),
+            prev_focus: Focus::Chat,
+            scroll_idx: 0,
+            focused: true,
+        };
+
+        let area = Rect::new(0, 0, 80, 24);
+        let mut buf = Buffer::empty(area);
+        let tag = app_state().await.chat_state.get_tag().unwrap_or("");
+        (&mut PopUp::new(tag, 0)).render(area, &mut buf, &mut popup);
+
+        let rendered: String = buf.content.iter().map(|c| c.symbol()).collect();
+        assert!(rendered.contains("A bright sunset"), "{rendered}");
+        assert!(!rendered.contains('*'), "markup marker leaked: {rendered}");
+        let (x, y) = find_cell(&buf, area, "bright").expect("caption missing");
+        assert!(buf[(x, y)].modifier.contains(Modifier::BOLD));
+    }
+
+    #[tokio::test]
+    async fn image_and_audio_popups_render_styled_captions() {
+        let area = Rect::new(0, 0, 80, 24);
+        let tag = app_state().await.chat_state.get_tag().unwrap_or("");
+
+        let (wake, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut image = image_message();
+        image.media.as_mut().unwrap().caption = Some(Text::from_markup("*bright* image"));
+        let mut popup = PopupState {
+            popup_type: PopupKind::Image(ImagePopup {
+                msg: image,
+                view: ImageWidgetState::new(wake),
+            }),
+            prev_focus: Focus::Chat,
+            scroll_idx: 0,
+            focused: true,
+        };
+        let mut buf = Buffer::empty(area);
+        (&mut PopUp::new(tag, 0)).render(area, &mut buf, &mut popup);
+        let rendered: String = buf.content.iter().map(|c| c.symbol()).collect();
+        assert!(rendered.contains("bright image"), "{rendered}");
+        assert!(!rendered.contains('*'), "markup marker leaked: {rendered}");
+        let (x, y) = find_cell(&buf, area, "bright").expect("image caption missing");
+        assert!(buf[(x, y)].modifier.contains(Modifier::BOLD));
+
+        let mut audio = audio_message();
+        audio.media.as_mut().unwrap().caption = Some(Text::from_markup("_quiet_ note"));
+        let mut popup = PopupState {
+            popup_type: PopupKind::Audio(AudioPopup {
+                msg: audio,
+                playback: None,
+                error_note: None,
+            }),
+            prev_focus: Focus::Chat,
+            scroll_idx: 0,
+            focused: true,
+        };
+        let mut buf = Buffer::empty(area);
+        (&mut PopUp::new(tag, 0)).render(area, &mut buf, &mut popup);
+        let rendered: String = buf.content.iter().map(|c| c.symbol()).collect();
+        assert!(rendered.contains("quiet note"), "{rendered}");
+        assert!(!rendered.contains('_'), "markup marker leaked: {rendered}");
+        let (x, y) = find_cell(&buf, area, "quiet").expect("audio caption missing");
+        assert!(buf[(x, y)].modifier.contains(Modifier::ITALIC));
+    }
+
+    #[tokio::test]
+    async fn video_popup_caption_wraps_with_styles_in_narrow_column() {
+        let mut msg = video_message("");
+        msg.media.as_mut().unwrap().caption = Some(Text::from_markup(
+            "intro *beta gamma delta epsilon zeta eta theta iota kappa*",
+        ));
+        let mut popup = video_popup(
+            msg,
+            Some(video_playback(PlayState::Paused, 0.0, 12.0)),
+            None,
+            None,
+        );
+
+        let area = Rect::new(0, 0, 80, 24);
+        let mut buf = Buffer::empty(area);
+        let tag = app_state().await.chat_state.get_tag().unwrap_or("");
+        (&mut PopUp::new(tag, 0)).render(area, &mut buf, &mut popup);
+
+        let rendered: String = buf.content.iter().map(|c| c.symbol()).collect();
+        assert!(
+            !rendered.contains('*'),
+            "markup marker leaked into caption: {rendered}"
+        );
+        let (intro_x, intro_y) = find_cell(&buf, area, "intro").expect("caption start missing");
+        assert!(intro_x > area.width / 2, "caption spilled into frame half");
+        assert!(!buf[(intro_x, intro_y)].modifier.contains(Modifier::BOLD));
+        let (beta_x, beta_y) = find_cell(&buf, area, "beta").expect("bold caption missing");
+        let (kappa_x, kappa_y) = find_cell(&buf, area, "kappa").expect("wrapped caption missing");
+        assert!(
+            beta_y != kappa_y,
+            "styled caption did not wrap across the narrow column"
+        );
+        assert!(beta_x > area.width / 2 && kappa_x > area.width / 2);
+        assert!(buf[(beta_x, beta_y)].modifier.contains(Modifier::BOLD));
+        assert!(
+            buf[(kappa_x, kappa_y)].modifier.contains(Modifier::BOLD),
+            "bold style must survive wrapping"
+        );
     }
 
     /// Deterministic mic for push-to-talk tests: no hardware involved.

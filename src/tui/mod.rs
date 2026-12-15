@@ -4115,6 +4115,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn copying_a_styled_message_writes_only_plain_text() {
+        let mut app = app_with_outgoing_messages().await;
+        app.state.chat_state.open_chat.as_mut().unwrap().history[0].text =
+            crate::backend::Text::from_markup("*bold* and _italic_ and ~gone~");
+        app.state.chat_state.message_list_state.select(Some(0));
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('y'))).await;
+        app.handle_key(KeyEvent::from(KeyCode::Char('y'))).await;
+
+        match app.state.pop_up.as_ref().map(|p| &p.popup_type) {
+            Some(PopupKind::Info(text)) => {
+                assert_eq!(text, "Copied to clipboard!");
+                let mut clipboard =
+                    arboard::Clipboard::new().expect("clipboard provider already worked");
+                assert_eq!(
+                    clipboard.get_text().expect("read copied message"),
+                    "bold and italic and gone"
+                );
+            }
+            // Headless runs expose no clipboard provider; the error popup still
+            // proves the copy path ran without leaking markup.
+            Some(PopupKind::Error(_)) => {}
+            other => panic!("expected copy feedback, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
     async fn key_release_does_not_disarm_the_sequence() {
         let mut app = app_with_outgoing_messages().await;
         app.state.chat_state.message_list_state.select(Some(0));

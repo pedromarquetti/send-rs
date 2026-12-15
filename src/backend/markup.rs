@@ -16,7 +16,6 @@ impl Text {
     /// Serialize styled text into the canonical markdown-like markup.
     // Each backend still sends plain text until the outbound phase; the TUI
     // edit loader will use this serializer then.
-    #[allow(dead_code)]
     pub fn to_markup(&self) -> String {
         serialize_markup(self)
     }
@@ -42,7 +41,6 @@ pub fn parse_markup(input: &str) -> Text {
 }
 
 /// Serialize styled text into canonical markdown-like markup.
-#[allow(dead_code)]
 pub fn serialize_markup(text: &Text) -> String {
     let chars: Vec<char> = text.plain().chars().collect();
     let mut styles = vec![TextStyle::default(); chars.len()];
