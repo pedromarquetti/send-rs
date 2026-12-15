@@ -5,8 +5,10 @@ use ratatui::widgets::{
 };
 use ratatui_textarea::TextArea;
 
-use crate::backend::Message;
-use crate::helpers::wrap_text;
+use crate::backend::{Message, TextStyle};
+use crate::helpers::{
+    StyledRun, apply_text_style, styled_lines, trim_styled, wrap_styled, wrap_text,
+};
 use crate::tui::chat::ChatState;
 use crate::tui::loading::{LoadingArea, LoadingState, spinner_symbol};
 use crate::tui::state::Focus;
@@ -471,10 +473,10 @@ fn message_lines(
             let caption = media
                 .caption
                 .as_ref()
-                .map(|caption| caption.plain().trim())
-                .filter(|c| !c.is_empty());
+                .map(trim_styled)
+                .filter(|caption| !caption.is_empty());
 
-            match caption {
+            match caption.as_ref() {
                 Some(caption) => {
                     // Media message: the media-type label leads on its own
                     // line ("Image:"); the caption follows below, wrapped to
@@ -489,10 +491,10 @@ fn message_lines(
                             .add_modifier(Modifier::ITALIC),
                     )));
 
-                    for text_line in caption.lines() {
-                        for chunk in wrap_text(text_line, available.max(1)) {
-                            any_truncated |= chunk.ends_with('…');
-                            lines.push(Line::from(body_spans(&chunk, needle, normal_text)));
+                    for text_line in styled_lines(caption) {
+                        for chunk in wrap_styled(&text_line, available.max(1)) {
+                            any_truncated |= chunk.truncated;
+                            lines.push(Line::from(body_spans(&chunk.spans, needle, normal_text)));
                         }
                     }
 
@@ -509,24 +511,25 @@ fn message_lines(
         }
         None => {
             let mut lines: Vec<Line> = Vec::new();
-            let mut text_lines = message.text.plain().lines();
+            let text_lines = styled_lines(&message.text);
+            let mut text_lines = text_lines.iter();
 
             if let Some(first) = text_lines.next() {
                 let first_chunks = if text_avail > 0 {
-                    wrap_text(first, text_avail)
+                    wrap_styled(first, text_avail)
                 } else {
-                    wrap_text(first, available.max(1))
+                    wrap_styled(first, available.max(1))
                 };
-                any_truncated |= first_chunks.iter().any(|c| c.ends_with('…'));
+                any_truncated |= first_chunks.iter().any(|chunk| chunk.truncated);
                 for chunk in first_chunks {
-                    lines.push(Line::from(body_spans(&chunk, needle, normal_text)));
+                    lines.push(Line::from(body_spans(&chunk.spans, needle, normal_text)));
                 }
             }
 
             for line in text_lines {
-                for chunk in wrap_text(line, available) {
-                    any_truncated |= chunk.ends_with('…');
-                    lines.push(Line::from(body_spans(&chunk, needle, normal_text)));
+                for chunk in wrap_styled(line, available) {
+                    any_truncated |= chunk.truncated;
+                    lines.push(Line::from(body_spans(&chunk.spans, needle, normal_text)));
                 }
             }
             lines
@@ -577,47 +580,70 @@ fn message_lines(
     // }
 }
 
-/// Split `text` into styled spans, flagging every case-insensitive occurrence
-/// of `needle` with a highlight. Without a needle the whole text keeps `style`.
-fn body_spans(text: &str, needle: Option<&str>, style: Style) -> Vec<Span<'static>> {
+/// Convert styled runs into ratatui spans, overlaying the search highlight on
+/// every case-insensitive occurrence of `needle`.
+fn body_spans(runs: &[StyledRun], needle: Option<&str>, base: Style) -> Vec<Span<'static>> {
+    let chars: Vec<(char, TextStyle)> = runs
+        .iter()
+        .flat_map(|run| {
+            let style = run.style;
+            run.text.chars().map(move |ch| (ch, style))
+        })
+        .collect();
+
     let needle = needle.map(str::to_lowercase);
-    let Some(needle) = needle.filter(|n| !n.is_empty()) else {
-        return vec![Span::styled(text.to_string(), style)];
-    };
-
-    let chars: Vec<char> = text.chars().collect();
-    let needle_chars: Vec<char> = needle.chars().collect();
-    let len = needle_chars.len();
-
-    let mut segments: Vec<(String, bool)> = Vec::new();
-    let mut i = 0;
-
-    while i < chars.len() {
-        let is_match = i + len <= chars.len()
-            && chars[i..i + len].iter().collect::<String>().to_lowercase() == needle;
-
-        if is_match {
-            let matched: String = chars[i..i + len].iter().collect();
-            segments.push((matched, true));
-            i += len;
-        } else {
-            match segments.last_mut() {
-                Some((seg, false)) => seg.push(chars[i]),
-                _ => segments.push((chars[i].to_string(), false)),
-            }
-            i += 1;
-        }
-    }
-
+    let needle = needle.as_deref().filter(|n| !n.is_empty());
+    let len = needle.map(|n| n.chars().count()).unwrap_or(0);
     let highlight = Style::default()
         .fg(Color::Black)
         .bg(Color::Yellow)
         .add_modifier(Modifier::BOLD);
 
-    segments
-        .into_iter()
-        .map(|(seg, matched)| Span::styled(seg, if matched { highlight } else { style }))
-        .collect()
+    let mut styled_chars: Vec<(char, Style)> = Vec::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let is_match = needle.is_some_and(|needle| {
+            len > 0
+                && i + len <= chars.len()
+                && chars[i..i + len]
+                    .iter()
+                    .map(|(ch, _)| *ch)
+                    .collect::<String>()
+                    .to_lowercase()
+                    == needle
+        });
+        if is_match {
+            for &(ch, style) in &chars[i..i + len] {
+                styled_chars.push((ch, apply_text_style(base, style).patch(highlight)));
+            }
+            i += len;
+        } else {
+            let (ch, style) = chars[i];
+            styled_chars.push((ch, apply_text_style(base, style)));
+            i += 1;
+        }
+    }
+
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut current = String::new();
+    let mut current_style: Option<Style> = None;
+    for (ch, style) in styled_chars {
+        if current_style == Some(style) {
+            current.push(ch);
+        } else {
+            if let Some(previous) = current_style.replace(style) {
+                spans.push(Span::styled(std::mem::take(&mut current), previous));
+            }
+            current.push(ch);
+        }
+    }
+    if let Some(style) = current_style {
+        spans.push(Span::styled(current, style));
+    }
+    if spans.is_empty() {
+        spans.push(Span::styled(String::new(), base));
+    }
+    spans
 }
 
 /// Number of visual rows the Write box needs for the given text at `width` columns, counting
@@ -652,7 +678,7 @@ pub(crate) fn format_timestamp(secs: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::{Chat, ChatId, MediaKind, MessageMedia};
+    use crate::backend::{Chat, ChatId, MediaKind, MessageMedia, Text, TextSpan};
     use crate::tui::chat::OpenChat;
     use ratatui::buffer::Cell;
     use ratatui::widgets::ListState;
@@ -690,6 +716,40 @@ mod tests {
             file_name: None,
         });
         msg
+    }
+
+    fn plain_runs(text: &str) -> Vec<StyledRun> {
+        vec![StyledRun {
+            text: text.to_string(),
+            style: TextStyle::default(),
+        }]
+    }
+
+    fn styled_text(parts: &[(&str, TextStyle)]) -> Text {
+        let mut plain = String::new();
+        let mut spans = Vec::new();
+        for &(part, style) in parts {
+            let start = plain.chars().count();
+            plain.push_str(part);
+            let end = plain.chars().count();
+            if style != TextStyle::default() {
+                spans.push(TextSpan { start, end, style });
+            }
+        }
+        Text::from_spans(plain, spans)
+    }
+
+    fn styled_message(parts: &[(&str, TextStyle)]) -> Message {
+        let mut msg = message("");
+        msg.text = styled_text(parts);
+        msg
+    }
+
+    fn span_text<'a>(line: &'a Line<'static>, needle: &str) -> &'a Span<'static> {
+        line.spans
+            .iter()
+            .find(|span| span.to_string().contains(needle))
+            .unwrap_or_else(|| panic!("no span containing {needle:?} in {line:?}"))
     }
 
     /// One Telegram chat, selected and open, holding a single message.
@@ -992,7 +1052,11 @@ mod tests {
     #[test]
     fn body_spans_highlights_case_insensitive_matches() {
         let style = Style::default().fg(Color::Gray);
-        let spans = body_spans("say Hello then hello again", Some("hello"), style);
+        let spans = body_spans(
+            &plain_runs("say Hello then hello again"),
+            Some("hello"),
+            style,
+        );
         assert_eq!(
             spans.iter().map(|s| s.to_string()).collect::<String>(),
             "say Hello then hello again"
@@ -1007,14 +1071,16 @@ mod tests {
     #[test]
     fn body_spans_without_needle_is_a_single_span() {
         let style = Style::default().fg(Color::Gray);
-        let spans = body_spans("plain text", None, style);
+        let spans = body_spans(&plain_runs("plain text"), None, style);
         assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].to_string(), "plain text");
+        assert_eq!(spans[0].style, style);
     }
 
     #[test]
     fn body_spans_ignores_empty_needle() {
         let style = Style::default().fg(Color::Gray);
-        let spans = body_spans("plain text", Some(""), style);
+        let spans = body_spans(&plain_runs("plain text"), Some(""), style);
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].to_string(), "plain text");
     }
@@ -1029,6 +1095,292 @@ mod tests {
             .count();
         assert_eq!(highlighted, 1);
         assert!(lines[0].to_string().contains("hello"));
+    }
+
+    #[test]
+    fn message_lines_renders_each_text_style() {
+        let msg = styled_message(&[
+            (
+                "bold",
+                TextStyle {
+                    bold: true,
+                    ..Default::default()
+                },
+            ),
+            (" ", TextStyle::default()),
+            (
+                "italic",
+                TextStyle {
+                    italic: true,
+                    ..Default::default()
+                },
+            ),
+            (" ", TextStyle::default()),
+            (
+                "under",
+                TextStyle {
+                    underline: true,
+                    ..Default::default()
+                },
+            ),
+            (" ", TextStyle::default()),
+            (
+                "strike",
+                TextStyle {
+                    strikethrough: true,
+                    ..Default::default()
+                },
+            ),
+            (" ", TextStyle::default()),
+            (
+                "code",
+                TextStyle {
+                    code: true,
+                    ..Default::default()
+                },
+            ),
+            (" ", TextStyle::default()),
+            (
+                "link",
+                TextStyle {
+                    link: true,
+                    ..Default::default()
+                },
+            ),
+            (" ", TextStyle::default()),
+            (
+                "quote",
+                TextStyle {
+                    blockquote: true,
+                    ..Default::default()
+                },
+            ),
+            (" ", TextStyle::default()),
+            (
+                "spoiler",
+                TextStyle {
+                    spoiler: true,
+                    ..Default::default()
+                },
+            ),
+        ]);
+
+        let lines = message_lines(&msg, 120, None, None, 0);
+        assert_eq!(lines.len(), 1);
+
+        let bold = span_text(&lines[0], "bold");
+        assert!(bold.style.add_modifier.contains(Modifier::BOLD));
+        let italic = span_text(&lines[0], "italic");
+        assert!(italic.style.add_modifier.contains(Modifier::ITALIC));
+        let under = span_text(&lines[0], "under");
+        assert!(under.style.add_modifier.contains(Modifier::UNDERLINED));
+        let strike = span_text(&lines[0], "strike");
+        assert!(strike.style.add_modifier.contains(Modifier::CROSSED_OUT));
+        let code = span_text(&lines[0], "code");
+        assert_eq!(code.style.fg, Some(Color::Cyan));
+        let link = span_text(&lines[0], "link");
+        assert_eq!(link.style.fg, Some(Color::LightBlue));
+        assert!(link.style.add_modifier.contains(Modifier::UNDERLINED));
+        let quote = span_text(&lines[0], "quote");
+        assert!(quote.style.add_modifier.contains(Modifier::DIM));
+        assert!(quote.style.add_modifier.contains(Modifier::ITALIC));
+        let spoiler = span_text(&lines[0], "spoiler");
+        assert!(spoiler.style.add_modifier.contains(Modifier::DIM));
+    }
+
+    #[test]
+    fn message_lines_preserves_styles_across_style_boundaries_and_wraps() {
+        let split = styled_message(&[
+            (
+                "bold",
+                TextStyle {
+                    bold: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "tail",
+                TextStyle {
+                    italic: true,
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let lines = message_lines(&split, 80, None, None, 0);
+        assert!(
+            span_text(&lines[0], "bold")
+                .style
+                .add_modifier
+                .contains(Modifier::BOLD)
+        );
+        let tail = span_text(&lines[0], "tail");
+        assert_eq!(tail.to_string(), "tail");
+        assert!(tail.style.add_modifier.contains(Modifier::ITALIC));
+
+        let wrapped = styled_message(&[
+            (
+                "alpha beta",
+                TextStyle {
+                    bold: true,
+                    ..Default::default()
+                },
+            ),
+            (" ", TextStyle::default()),
+            (
+                "gamma delta",
+                TextStyle {
+                    italic: true,
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let head_width = format!("Alice {}", format_timestamp(0)).len();
+        // text_avail = width - 2 - (head_width + 2) = 18
+        let width = (18 + head_width + 4) as u16;
+        let lines = message_lines(&wrapped, width, None, None, 0);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].to_string().ends_with("alpha beta gamma"));
+        let bold = span_text(&lines[0], "alpha beta");
+        assert_eq!(bold.to_string(), "alpha beta");
+        assert!(bold.style.add_modifier.contains(Modifier::BOLD));
+        let gamma = span_text(&lines[0], "gamma");
+        assert_eq!(gamma.to_string(), "gamma");
+        assert!(gamma.style.add_modifier.contains(Modifier::ITALIC));
+        assert_eq!(lines[1].to_string(), "delta");
+        assert!(
+            lines[1]
+                .spans
+                .iter()
+                .all(|span| span.style.add_modifier.contains(Modifier::ITALIC))
+        );
+    }
+
+    #[test]
+    fn message_lines_long_styled_word_truncates_with_a_styled_ellipsis_and_hint() {
+        let msg = styled_message(&[(
+            "abcdefghij",
+            TextStyle {
+                bold: true,
+                ..Default::default()
+            },
+        )]);
+        let lines = message_lines(&msg, 10, None, None, 0);
+        assert_eq!(lines.len(), 2, "body line + truncation hint");
+        assert!(lines[0].to_string().contains("abcdefg…"));
+        let ellipsis = span_text(&lines[0], "…");
+        assert_eq!(ellipsis.to_string(), "abcdefg…");
+        assert!(ellipsis.style.add_modifier.contains(Modifier::BOLD));
+        assert!(lines[1].to_string().contains("Press Enter"));
+    }
+
+    #[test]
+    fn message_lines_literal_ellipsis_does_not_add_a_truncation_hint() {
+        let lines = message_lines(&message("hello…"), 80, None, None, 0);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].to_string().contains("hello…"));
+    }
+
+    #[test]
+    fn message_lines_search_highlight_overlays_formatted_text() {
+        let msg = styled_message(&[
+            (
+                "hello",
+                TextStyle {
+                    bold: true,
+                    italic: true,
+                    ..Default::default()
+                },
+            ),
+            (" ", TextStyle::default()),
+            (
+                "world",
+                TextStyle {
+                    underline: true,
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let lines = message_lines(&msg, 80, None, Some("HELLO"), 0);
+        let highlighted = span_text(&lines[0], "hello");
+        assert_eq!(highlighted.to_string(), "hello");
+        assert_eq!(highlighted.style.fg, Some(Color::Black));
+        assert_eq!(highlighted.style.bg, Some(Color::Yellow));
+        assert!(highlighted.style.add_modifier.contains(Modifier::BOLD));
+        assert!(highlighted.style.add_modifier.contains(Modifier::ITALIC));
+
+        let world = span_text(&lines[0], "world");
+        assert_eq!(world.to_string(), "world");
+        assert!(world.style.add_modifier.contains(Modifier::UNDERLINED));
+        assert_eq!(world.style.bg, None);
+    }
+
+    #[test]
+    fn message_lines_renders_styled_multiline_text_per_line() {
+        let msg = styled_message(&[
+            (
+                "first",
+                TextStyle {
+                    bold: true,
+                    ..Default::default()
+                },
+            ),
+            ("\n", TextStyle::default()),
+            (
+                "second",
+                TextStyle {
+                    italic: true,
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let lines = message_lines(&msg, 80, None, None, 0);
+        assert_eq!(lines.len(), 2);
+        let first = span_text(&lines[0], "first");
+        assert!(first.style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(lines[1].to_string(), "second");
+        let second = span_text(&lines[1], "second");
+        assert!(second.style.add_modifier.contains(Modifier::ITALIC));
+        assert!(!second.style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn message_lines_renders_wrapped_styled_media_caption() {
+        let mut msg = media_message(MediaKind::Image, None);
+        msg.media.as_mut().unwrap().caption = Some(styled_text(&[
+            ("  ", TextStyle::default()),
+            (
+                "alpha beta",
+                TextStyle {
+                    bold: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                " gamma delta",
+                TextStyle {
+                    italic: true,
+                    ..Default::default()
+                },
+            ),
+        ]));
+
+        let lines = message_lines(&msg, 14, None, None, 0);
+        assert_eq!(lines.len(), 3, "media label + two wrapped caption lines");
+        assert!(lines[0].to_string().contains("Image:"));
+        assert_eq!(lines[1].to_string(), "alpha beta");
+        assert!(
+            lines[1]
+                .spans
+                .iter()
+                .all(|span| span.style.add_modifier.contains(Modifier::BOLD))
+        );
+        assert_eq!(lines[2].to_string(), "gamma delta");
+        assert!(
+            lines[2]
+                .spans
+                .iter()
+                .all(|span| span.style.add_modifier.contains(Modifier::ITALIC))
+        );
     }
 
     #[test]

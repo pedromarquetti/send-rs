@@ -914,7 +914,7 @@ fn search_anchor_id(state: &ChatState) -> Option<ChatId> {
 mod tests {
     use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
-    use crate::backend::Provider;
+    use crate::backend::{Provider, TextSpan, TextStyle};
 
     use super::*;
 
@@ -2022,6 +2022,104 @@ mod tests {
         // message (1) no longer matches, so the first match wins.
         assert_eq!(state.message_search.indices(), &[0, 2]);
         assert_eq!(state.message_list_state.selected(), Some(0));
+    }
+
+    #[test]
+    fn message_search_matches_styled_text_via_its_plain_string() {
+        let chat_id = ChatId::Telegram(1);
+        let mut styled = message_with_text(chat_id.clone(), "");
+        styled.text = Text::from_spans(
+            "needle",
+            [
+                TextSpan {
+                    start: 0,
+                    end: 3,
+                    style: TextStyle {
+                        bold: true,
+                        ..Default::default()
+                    },
+                },
+                TextSpan {
+                    start: 3,
+                    end: 6,
+                    style: TextStyle {
+                        italic: true,
+                        ..Default::default()
+                    },
+                },
+            ],
+        );
+        let mut state = ChatState {
+            open_chat: Some(OpenChat {
+                chat: chat(chat_id.clone(), "A"),
+                history: vec![styled, message_with_text(chat_id, "other")],
+                has_more_history: true,
+            }),
+            ..Default::default()
+        };
+
+        state.begin_message_search();
+        for ch in "needle".chars() {
+            state.message_search_input(KeyEvent::from(KeyCode::Char(ch)));
+        }
+
+        assert_eq!(state.message_search.indices(), &[0]);
+    }
+
+    #[test]
+    fn update_message_text_keeps_spans_and_refreshes_message_search() {
+        let chat_id = ChatId::Telegram(1);
+        let id = MessageId::from("m1");
+        let mut msg = message_with_id(chat_id.clone(), "old", 0);
+        msg.message_id = id.clone();
+        let mut state = ChatState {
+            open_chat: Some(OpenChat {
+                chat: chat(chat_id, "A"),
+                history: vec![msg],
+                has_more_history: true,
+            }),
+            ..Default::default()
+        };
+
+        state.begin_message_search();
+        for ch in "new".chars() {
+            state.message_search_input(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        assert!(state.message_search.indices().is_empty());
+
+        let updated = Text::from_spans(
+            "new styled",
+            [
+                TextSpan {
+                    start: 0,
+                    end: 3,
+                    style: TextStyle {
+                        bold: true,
+                        ..Default::default()
+                    },
+                },
+                TextSpan {
+                    start: 4,
+                    end: 10,
+                    style: TextStyle {
+                        italic: true,
+                        ..Default::default()
+                    },
+                },
+            ],
+        );
+        assert!(state.update_message_text(&id, &updated));
+
+        let stored = state.find_message(&id).unwrap();
+        assert_eq!(stored.text.plain(), "new styled");
+        assert_eq!(stored.text.spans(), updated.spans());
+        assert_eq!(state.message_search.indices(), &[0]);
+
+        assert!(state.update_message_text(&id, &Text::new("plain again")));
+        let stored = state.find_message(&id).unwrap();
+        assert_eq!(stored.text.plain(), "plain again");
+        assert!(stored.text.spans().is_empty());
+        assert!(state.message_search.indices().is_empty());
     }
 
     #[test]

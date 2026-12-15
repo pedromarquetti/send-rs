@@ -131,54 +131,239 @@ pub fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
 pub fn wrap_styled(text: &Text, max_width: usize) -> Vec<WrappedChunk> {
     let chars = styled_chars(text);
     if max_width == 0 {
-        return vec![text.to_string()];
+        return vec![WrappedChunk {
+            spans: runs_from_chars(&chars),
+            truncated: false,
+        }];
     }
 
-    let words: Vec<&str> = text.split_whitespace().collect();
+    let mut words: Vec<Vec<(char, TextStyle)>> = Vec::new();
+    let mut separators: Vec<TextStyle> = Vec::new();
+    let mut word: Vec<(char, TextStyle)> = Vec::new();
+    let mut whitespace_style: Option<TextStyle> = None;
+
+    for &(ch, style) in &chars {
+        if ch.is_whitespace() {
+            if !word.is_empty() {
+                words.push(std::mem::take(&mut word));
+                whitespace_style = None;
+            }
+            if whitespace_style.is_none() {
+                whitespace_style = Some(style);
+            }
+        } else {
+            if word.is_empty() && !words.is_empty() {
+                separators.push(whitespace_style.unwrap_or_default());
+                whitespace_style = None;
+            }
+            word.push((ch, style));
+        }
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
 
     if words.is_empty() {
-        return vec![text.to_string()];
+        return vec![WrappedChunk {
+            spans: runs_from_chars(&chars),
+            truncated: false,
+        }];
     }
 
-    let mut chunks = Vec::new();
-    let mut current = String::new();
+    let mut chunks: Vec<WrappedChunk> = Vec::new();
+    let mut current: Vec<(char, TextStyle)> = Vec::new();
 
-    for word in words {
-        let word_width = word.chars().count();
-        let fits = !current.is_empty() && current.chars().count() + 1 + word_width <= max_width;
+    for (word_idx, word) in words.into_iter().enumerate() {
+        let word_width = word.len();
+        let fits = !current.is_empty() && current.len() + 1 + word_width <= max_width;
         if current.is_empty() {
             if word_width > max_width {
-                let truncated: String = word.chars().take(max_width.saturating_sub(1)).collect();
-                chunks.push(format!("{truncated}…"));
+                chunks.push(truncate_word(&word, max_width));
             } else {
-                current = word.to_string();
+                current = word;
             }
         } else if fits {
-            current.push(' ');
-            current.push_str(word);
+            let separator = separators
+                .get(word_idx.saturating_sub(1))
+                .copied()
+                .unwrap_or_default();
+            current.push((' ', separator));
+            current.extend(word);
         } else {
-            chunks.push(std::mem::take(&mut current));
+            chunks.push(WrappedChunk {
+                spans: runs_from_chars(&current),
+                truncated: false,
+            });
+            current.clear();
             if word_width > max_width {
-                let truncated: String = word.chars().take(max_width.saturating_sub(1)).collect();
-                chunks.push(format!("{truncated}…"));
+                chunks.push(truncate_word(&word, max_width));
             } else {
-                current = word.to_string();
+                current = word;
             }
         }
     }
     if !current.is_empty() {
-        chunks.push(current);
+        chunks.push(WrappedChunk {
+            spans: runs_from_chars(&current),
+            truncated: false,
+        });
     }
     if chunks.is_empty() {
-        chunks.push(text.to_string());
+        chunks.push(WrappedChunk {
+            spans: runs_from_chars(&chars),
+            truncated: false,
+        });
     }
     chunks
 }
 
+fn truncate_word(word: &[(char, TextStyle)], max_width: usize) -> WrappedChunk {
+    let kept = max_width.saturating_sub(1);
+    let mut truncated: Vec<(char, TextStyle)> = word.iter().take(kept).copied().collect();
+    let ellipsis_style = truncated
+        .last()
+        .or_else(|| word.first())
+        .map(|(_, style)| *style)
+        .unwrap_or_default();
+    truncated.push(('…', ellipsis_style));
+    WrappedChunk {
+        spans: runs_from_chars(&truncated),
+        truncated: true,
+    }
+}
+
+fn styled_chars(text: &Text) -> Vec<(char, TextStyle)> {
+    let mut chars: Vec<(char, TextStyle)> = text
+        .plain()
+        .chars()
+        .map(|ch| (ch, TextStyle::default()))
+        .collect();
+    for span in text.spans() {
+        let start = span.start.min(chars.len());
+        let end = span.end.min(chars.len());
+        for slot in &mut chars[start..end] {
+            slot.1 = slot.1 | span.style;
+        }
+    }
+    chars
+}
+
+fn runs_from_chars(chars: &[(char, TextStyle)]) -> Vec<StyledRun> {
+    let mut runs: Vec<StyledRun> = Vec::new();
+    for &(ch, style) in chars {
+        match runs.last_mut() {
+            Some(run) if run.style == style => run.text.push(ch),
+            _ => runs.push(StyledRun {
+                text: ch.to_string(),
+                style,
+            }),
+        }
+    }
+    runs
+}
+
+fn chars_to_text(chars: &[(char, TextStyle)]) -> Text {
+    let mut plain = String::with_capacity(chars.len());
+    let mut spans: Vec<TextSpan> = Vec::new();
+    for (idx, &(ch, style)) in chars.iter().enumerate() {
+        plain.push(ch);
+        if style == TextStyle::default() {
+            continue;
+        }
+        if let Some(last) = spans.last_mut()
+            && last.end == idx
+            && last.style == style
+        {
+            last.end = idx + 1;
+        } else {
+            spans.push(TextSpan {
+                start: idx,
+                end: idx + 1,
+                style,
+            });
+        }
+    }
+    Text::from_spans(plain, spans)
+}
+
+/// Split styled text into lines using the same line-ending rules as `str::lines`,
+/// preserving style runs relative to each line.
+pub fn styled_lines(text: &Text) -> Vec<Text> {
+    let chars = styled_chars(text);
+    let mut lines = Vec::new();
+    let mut current: Vec<(char, TextStyle)> = Vec::new();
+    for &(ch, style) in &chars {
+        if ch == '\n' {
+            if current.last().is_some_and(|(c, _)| *c == '\r') {
+                current.pop();
+            }
+            lines.push(chars_to_text(&current));
+            current.clear();
+        } else {
+            current.push((ch, style));
+        }
+    }
+    if !current.is_empty() {
+        lines.push(chars_to_text(&current));
+    }
+    lines
+}
+
+/// Trim leading and trailing whitespace from styled text while preserving styles.
+pub fn trim_styled(text: &Text) -> Text {
+    let chars = styled_chars(text);
+    let start = chars
+        .iter()
+        .position(|(ch, _)| !ch.is_whitespace())
+        .unwrap_or(chars.len());
+    let end = chars
+        .iter()
+        .rposition(|(ch, _)| !ch.is_whitespace())
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
+    if start >= end {
+        return Text::new(String::new());
+    }
+    chars_to_text(&chars[start..end])
+}
+
+/// Map provider-neutral text formatting onto a ratatui style, preserving the
+/// caller's base tone and adding formatting modifiers/colors on top.
+pub fn apply_text_style(base: Style, style: TextStyle) -> Style {
+    let mut out = base;
+    if style.bold {
+        out = out.add_modifier(Modifier::BOLD);
+    }
+    if style.italic {
+        out = out.add_modifier(Modifier::ITALIC);
+    }
+    if style.underline {
+        out = out.add_modifier(Modifier::UNDERLINED);
+    }
+    if style.strikethrough {
+        out = out.add_modifier(Modifier::CROSSED_OUT);
+    }
+    if style.code || style.code_block {
+        out = out.fg(Color::Cyan);
+    }
+    if style.blockquote {
+        out = out
+            .add_modifier(Modifier::DIM)
+            .add_modifier(Modifier::ITALIC);
+    }
+    if style.spoiler {
+        out = out.add_modifier(Modifier::DIM);
+    }
+    if style.link {
+        out = out.fg(Color::LightBlue).add_modifier(Modifier::UNDERLINED);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::available_message_actions;
-    use crate::backend::{ChatId, Message, MessageAction, MessageId};
+    use super::*;
+    use crate::backend::{ChatId, Message, MessageId};
 
     fn sample_message(from_me: bool, pending: bool, failed: bool) -> Message {
         Message {
@@ -195,6 +380,281 @@ mod tests {
             reply_ctx: None,
             pending,
             failed,
+        }
+    }
+
+    fn span(start: usize, end: usize, style: TextStyle) -> TextSpan {
+        TextSpan { start, end, style }
+    }
+
+    fn bold() -> TextStyle {
+        TextStyle {
+            bold: true,
+            ..TextStyle::default()
+        }
+    }
+
+    fn italic() -> TextStyle {
+        TextStyle {
+            italic: true,
+            ..TextStyle::default()
+        }
+    }
+
+    #[test]
+    fn wrap_text_preserves_plain_behavior() {
+        assert_eq!(wrap_text("hello world", 11), vec!["hello world"]);
+        assert_eq!(wrap_text("hello world", 5), vec!["hello", "world"]);
+        assert_eq!(wrap_text("abcdefgh", 5), vec!["abcd…"]);
+        assert_eq!(wrap_text("", 5), vec![""]);
+        assert_eq!(wrap_text("   ", 5), vec!["   "]);
+        assert_eq!(wrap_text("hello", 0), vec!["hello"]);
+    }
+
+    #[test]
+    fn wrap_styled_preserves_styles_across_wrap_and_style_boundaries() {
+        let text = Text::from_spans("hello world", [span(0, 5, bold()), span(6, 11, italic())]);
+        let chunks = wrap_styled(&text, 5);
+        assert_eq!(chunks.len(), 2);
+        assert!(!chunks[0].truncated);
+        assert!(!chunks[1].truncated);
+        assert_eq!(
+            chunks[0].spans,
+            vec![StyledRun {
+                text: "hello".into(),
+                style: bold(),
+            }]
+        );
+        assert_eq!(
+            chunks[1].spans,
+            vec![StyledRun {
+                text: "world".into(),
+                style: italic(),
+            }]
+        );
+
+        let one_line = wrap_styled(&text, 11);
+        assert_eq!(one_line.len(), 1);
+        assert_eq!(
+            one_line[0].spans,
+            vec![
+                StyledRun {
+                    text: "hello".into(),
+                    style: bold(),
+                },
+                StyledRun {
+                    text: " ".into(),
+                    style: TextStyle::default(),
+                },
+                StyledRun {
+                    text: "world".into(),
+                    style: italic(),
+                },
+            ]
+        );
+
+        let all_bold = Text::from_spans("hello world", [span(0, 11, bold())]);
+        let joined = wrap_styled(&all_bold, 11);
+        assert_eq!(
+            joined[0].spans,
+            vec![StyledRun {
+                text: "hello world".into(),
+                style: bold(),
+            }]
+        );
+    }
+
+    #[test]
+    fn wrap_styled_preserves_style_transitions_within_a_word() {
+        let text = Text::from_spans("hello", [span(0, 2, bold()), span(2, 5, italic())]);
+        let chunks = wrap_styled(&text, 5);
+        assert_eq!(chunks.len(), 1);
+        assert!(!chunks[0].truncated);
+        assert_eq!(
+            chunks[0].spans,
+            vec![
+                StyledRun {
+                    text: "he".into(),
+                    style: bold(),
+                },
+                StyledRun {
+                    text: "llo".into(),
+                    style: italic(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn wrap_styled_ellipsis_inherits_the_last_kept_style() {
+        let text = Text::from_spans("abcdef", [span(0, 2, bold()), span(2, 6, italic())]);
+        let chunks = wrap_styled(&text, 4);
+        assert_eq!(chunks.len(), 1);
+        assert!(chunks[0].truncated);
+        assert_eq!(
+            chunks[0].spans,
+            vec![
+                StyledRun {
+                    text: "ab".into(),
+                    style: bold(),
+                },
+                StyledRun {
+                    text: "c…".into(),
+                    style: italic(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn wrap_styled_marks_truncated_words_and_keeps_styles() {
+        let text = Text::from_spans("abcdefgh", [span(0, 8, bold())]);
+        let chunks = wrap_styled(&text, 5);
+        assert_eq!(chunks.len(), 1);
+        assert!(chunks[0].truncated);
+        assert_eq!(
+            chunks[0].spans,
+            vec![StyledRun {
+                text: "abcd…".into(),
+                style: bold(),
+            }]
+        );
+    }
+
+    #[test]
+    fn styled_lines_and_trim_preserve_styles() {
+        let text = Text::from_spans("  ab\r\ncd  ", [span(2, 4, bold()), span(6, 8, italic())]);
+        let lines = styled_lines(&text);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].plain(), "  ab");
+        assert_eq!(lines[0].spans(), &[span(2, 4, bold())]);
+        assert_eq!(lines[1].plain(), "cd  ");
+        assert_eq!(lines[1].spans(), &[span(0, 2, italic())]);
+
+        let trimmed = trim_styled(&text);
+        assert_eq!(trimmed.plain(), "ab\r\ncd");
+        assert_eq!(trimmed.spans(), &[span(0, 2, bold()), span(4, 6, italic())]);
+        assert!(trim_styled(&Text::new("   ")).is_empty());
+        assert!(styled_lines(&Text::new("")).is_empty());
+    }
+
+    #[test]
+    fn apply_text_style_maps_each_flag_and_preserves_base_tone() {
+        let base = Style::default().fg(Color::DarkGray);
+
+        for (style, modifier) in [
+            (
+                TextStyle {
+                    bold: true,
+                    ..TextStyle::default()
+                },
+                Modifier::BOLD,
+            ),
+            (
+                TextStyle {
+                    italic: true,
+                    ..TextStyle::default()
+                },
+                Modifier::ITALIC,
+            ),
+            (
+                TextStyle {
+                    underline: true,
+                    ..TextStyle::default()
+                },
+                Modifier::UNDERLINED,
+            ),
+            (
+                TextStyle {
+                    strikethrough: true,
+                    ..TextStyle::default()
+                },
+                Modifier::CROSSED_OUT,
+            ),
+        ] {
+            let mapped = apply_text_style(base, style);
+            assert_eq!(mapped.fg, Some(Color::DarkGray));
+            assert!(
+                mapped.add_modifier.contains(modifier),
+                "missing {modifier:?}"
+            );
+        }
+
+        let code = apply_text_style(
+            base,
+            TextStyle {
+                code: true,
+                ..TextStyle::default()
+            },
+        );
+        assert_eq!(code.fg, Some(Color::Cyan));
+        let code_block = apply_text_style(
+            base,
+            TextStyle {
+                code_block: true,
+                ..TextStyle::default()
+            },
+        );
+        assert_eq!(code_block.fg, Some(Color::Cyan));
+
+        let quote = apply_text_style(
+            base,
+            TextStyle {
+                blockquote: true,
+                ..TextStyle::default()
+            },
+        );
+        assert!(
+            quote.add_modifier.contains(Modifier::DIM)
+                && quote.add_modifier.contains(Modifier::ITALIC)
+        );
+
+        let spoiler = apply_text_style(
+            base,
+            TextStyle {
+                spoiler: true,
+                ..TextStyle::default()
+            },
+        );
+        assert!(spoiler.add_modifier.contains(Modifier::DIM));
+
+        let link = apply_text_style(
+            base,
+            TextStyle {
+                link: true,
+                ..TextStyle::default()
+            },
+        );
+        assert_eq!(link.fg, Some(Color::LightBlue));
+        assert!(link.add_modifier.contains(Modifier::UNDERLINED));
+    }
+
+    #[test]
+    fn apply_text_style_combines_all_formatting_flags() {
+        let base = Style::default().fg(Color::DarkGray);
+        let all = apply_text_style(
+            base,
+            TextStyle {
+                bold: true,
+                italic: true,
+                underline: true,
+                strikethrough: true,
+                code: true,
+                code_block: true,
+                blockquote: true,
+                spoiler: true,
+                link: true,
+            },
+        );
+        assert_eq!(all.fg, Some(Color::LightBlue));
+        for modifier in [
+            Modifier::BOLD,
+            Modifier::ITALIC,
+            Modifier::UNDERLINED,
+            Modifier::CROSSED_OUT,
+            Modifier::DIM,
+        ] {
+            assert!(all.add_modifier.contains(modifier), "missing {modifier:?}");
         }
     }
 

@@ -24,7 +24,7 @@ impl Text {
 
 /// Parse canonical markdown-like markup into styled text.
 ///
-/// This method converts &str to [`Text`] 
+/// This method converts &str to [`Text`]
 pub fn parse_markup(input: &str) -> Text {
     let chars: Vec<char> = input.chars().collect();
     let mut pos = 0;
