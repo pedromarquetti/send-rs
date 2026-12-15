@@ -3,7 +3,7 @@ use crate::helpers::relative;
 
 use super::{
     BackendError, BackendEvent, Chat, ChatId, LoginStepState, MediaKind, Message, MessageAction,
-    MessageId, MessageMedia, Messenger, ReplyContext, Text,
+    MessageId, MessageMedia, Messenger, ReplyContext, Text, TextSpan, TextStyle,
 };
 use anyhow::Result;
 use grammers_client::client::UpdatesConfiguration;
@@ -102,9 +102,106 @@ fn telegram_media_kind(msg: &message::Message) -> Option<MediaKind> {
     }
 }
 
+/// Convert Telegram message text (or a media caption) and its UTF-16
+/// formatting entities into provider-neutral styled [`Text`].
+fn telegram_text_with_entities(text: &str, entities: Option<&[tl::enums::MessageEntity]>) -> Text {
+    let Some(entities) = entities else {
+        return Text::from(text);
+    };
+
+    let total_utf16: usize = text.chars().map(char::len_utf16).sum();
+    let char_boundary = |target: usize, round_up: bool| -> usize {
+        let mut pos = 0usize;
+        for (idx, ch) in text.chars().enumerate() {
+            let next = pos + ch.len_utf16();
+            if target < next {
+                return if round_up && target > pos {
+                    idx + 1
+                } else {
+                    idx
+                };
+            }
+            if target == next {
+                return idx + 1;
+            }
+            pos = next;
+        }
+        text.chars().count()
+    };
+
+    let mut spans = Vec::new();
+    for entity in entities {
+        let length = i64::from(entity.length());
+        if length <= 0 {
+            continue;
+        }
+        let offset = i64::from(entity.offset());
+        let end = offset.saturating_add(length);
+        let start_u16 = offset.clamp(0, total_utf16 as i64) as usize;
+        let end_u16 = end.clamp(0, total_utf16 as i64) as usize;
+
+        if start_u16 >= end_u16 {
+            continue;
+        }
+
+        let style = match entity {
+            tl::enums::MessageEntity::Bold(_) => TextStyle {
+                bold: true,
+                ..TextStyle::default()
+            },
+            tl::enums::MessageEntity::Italic(_) => TextStyle {
+                italic: true,
+                ..TextStyle::default()
+            },
+            tl::enums::MessageEntity::Underline(_) => TextStyle {
+                underline: true,
+                ..TextStyle::default()
+            },
+            tl::enums::MessageEntity::Strike(_) => TextStyle {
+                strikethrough: true,
+                ..TextStyle::default()
+            },
+            tl::enums::MessageEntity::Code(_) => TextStyle {
+                code: true,
+                ..TextStyle::default()
+            },
+            tl::enums::MessageEntity::Pre(_) => TextStyle {
+                code_block: true,
+                ..TextStyle::default()
+            },
+            tl::enums::MessageEntity::Blockquote(_) => TextStyle {
+                blockquote: true,
+                ..TextStyle::default()
+            },
+            tl::enums::MessageEntity::Spoiler(_) => TextStyle {
+                spoiler: true,
+                ..TextStyle::default()
+            },
+            tl::enums::MessageEntity::TextUrl(_)
+            | tl::enums::MessageEntity::Url(_)
+            | tl::enums::MessageEntity::Mention(_)
+            | tl::enums::MessageEntity::MentionName(_)
+            | tl::enums::MessageEntity::InputMessageEntityMentionName(_) => TextStyle {
+                link: true,
+                ..TextStyle::default()
+            },
+            _ => continue,
+        };
+
+        let start = char_boundary(start_u16, false);
+        let end = char_boundary(end_u16, true);
+        if start < end {
+            spans.push(TextSpan { start, end, style });
+        }
+    }
+
+    Text::from_spans(text, spans)
+}
+
 fn telegram_message_media(msg: &message::Message) -> Option<MessageMedia> {
     let kind = telegram_media_kind(msg)?;
-    let caption = (!msg.text().trim().is_empty()).then(|| Text::from(msg.text()));
+    let caption = (!msg.text().trim().is_empty())
+        .then(|| telegram_text_with_entities(msg.text(), msg.fmt_entities().map(Vec::as_slice)));
 
     // Document-backed media carry a file name; Photos do not.
     let file_name = match msg.media() {
@@ -127,7 +224,7 @@ fn telegram_message_text(msg: &message::Message) -> Text {
             .unwrap_or_else(|| format!("{}, click to show", media.kind.label()).into());
     }
 
-    Text::from(msg.text())
+    telegram_text_with_entities(msg.text(), msg.fmt_entities().map(Vec::as_slice))
 }
 
 fn telegram_message_sender(msg: &message::Message, from_me: bool) -> String {
@@ -163,11 +260,22 @@ fn normalize_telegram_message(
     let media = telegram_message_media(msg);
 
     let text = match &media {
-        Some(media) => match media.caption.clone() {
-            Some(caption) => format!("{}: {}", media.kind.label(), caption).into(),
+        Some(media) => match media.caption.as_ref() {
+            Some(caption) => {
+                let prefix = format!("{}: ", media.kind.label());
+                let offset = prefix.chars().count();
+                Text::from_spans(
+                    format!("{prefix}{}", caption.plain()),
+                    caption.spans().iter().map(|span| TextSpan {
+                        start: span.start + offset,
+                        end: span.end + offset,
+                        style: span.style,
+                    }),
+                )
+            }
             None => format!("{}, click to show", media.kind.label()).into(),
         },
-        None => Text::from(msg.text()),
+        None => telegram_text_with_entities(msg.text(), msg.fmt_entities().map(Vec::as_slice)),
     };
 
     Message {
@@ -944,7 +1052,7 @@ async fn reply_context(_client: &Client, msg: &message::Message) -> Option<Reply
             .to_string()
     };
 
-    let text = Text::from(target.text());
+    let text = telegram_text_with_entities(target.text(), target.fmt_entities().map(Vec::as_slice));
     let timestamp = target.date().timestamp();
 
     Some(ReplyContext {
@@ -1559,6 +1667,414 @@ mod tests {
 
     fn updates_stored(messenger: &TelegramMessenger) -> bool {
         messenger.updates.lock().unwrap().is_some()
+    }
+
+    fn span(start: usize, end: usize, style: TextStyle) -> TextSpan {
+        TextSpan { start, end, style }
+    }
+
+    fn entity_list(text: &str, entities: Option<&[tl::enums::MessageEntity]>) -> Text {
+        telegram_text_with_entities(text, entities)
+    }
+
+    #[test]
+    fn telegram_entities_map_basic_styles_and_partial_overlap() {
+        let entities = [
+            tl::types::MessageEntityBold {
+                offset: 0,
+                length: 5,
+            }
+            .into(),
+            tl::types::MessageEntityItalic {
+                offset: 3,
+                length: 5,
+            }
+            .into(),
+        ];
+        let text = entity_list("hello world", Some(&entities));
+        assert_eq!(text.plain(), "hello world");
+        assert_eq!(
+            text.spans(),
+            &[
+                span(
+                    0,
+                    3,
+                    TextStyle {
+                        bold: true,
+                        ..TextStyle::default()
+                    }
+                ),
+                span(
+                    3,
+                    5,
+                    TextStyle {
+                        bold: true,
+                        italic: true,
+                        ..TextStyle::default()
+                    }
+                ),
+                span(
+                    5,
+                    8,
+                    TextStyle {
+                        italic: true,
+                        ..TextStyle::default()
+                    }
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn telegram_entities_map_nested_styles() {
+        let entities = [
+            tl::types::MessageEntityBold {
+                offset: 0,
+                length: 3,
+            }
+            .into(),
+            tl::types::MessageEntityItalic {
+                offset: 1,
+                length: 1,
+            }
+            .into(),
+        ];
+        let text = entity_list("abc", Some(&entities));
+        assert_eq!(
+            text.spans(),
+            &[
+                span(
+                    0,
+                    1,
+                    TextStyle {
+                        bold: true,
+                        ..TextStyle::default()
+                    }
+                ),
+                span(
+                    1,
+                    2,
+                    TextStyle {
+                        bold: true,
+                        italic: true,
+                        ..TextStyle::default()
+                    }
+                ),
+                span(
+                    2,
+                    3,
+                    TextStyle {
+                        bold: true,
+                        ..TextStyle::default()
+                    }
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn telegram_entities_map_remaining_formatting_styles() {
+        let text = "abcdefghijk";
+        let entities = [
+            tl::types::MessageEntityUnderline {
+                offset: 0,
+                length: 1,
+            }
+            .into(),
+            tl::types::MessageEntityStrike {
+                offset: 1,
+                length: 1,
+            }
+            .into(),
+            tl::types::MessageEntityCode {
+                offset: 2,
+                length: 1,
+            }
+            .into(),
+            tl::types::MessageEntityPre {
+                offset: 3,
+                length: 1,
+                language: String::new(),
+            }
+            .into(),
+            tl::types::MessageEntityBlockquote {
+                collapsed: false,
+                offset: 4,
+                length: 1,
+            }
+            .into(),
+            tl::types::MessageEntitySpoiler {
+                offset: 5,
+                length: 1,
+            }
+            .into(),
+            tl::types::MessageEntityTextUrl {
+                offset: 6,
+                length: 1,
+                url: "https://example.com".into(),
+            }
+            .into(),
+            tl::types::MessageEntityUrl {
+                offset: 7,
+                length: 1,
+            }
+            .into(),
+            tl::types::MessageEntityMention {
+                offset: 8,
+                length: 1,
+            }
+            .into(),
+            tl::types::MessageEntityMentionName {
+                offset: 9,
+                length: 1,
+                user_id: 123,
+            }
+            .into(),
+            tl::types::MessageEntityBold {
+                offset: 10,
+                length: 1,
+            }
+            .into(),
+        ];
+        let text = entity_list(text, Some(&entities));
+        assert_eq!(
+            text.spans(),
+            &[
+                span(
+                    0,
+                    1,
+                    TextStyle {
+                        underline: true,
+                        ..TextStyle::default()
+                    }
+                ),
+                span(
+                    1,
+                    2,
+                    TextStyle {
+                        strikethrough: true,
+                        ..TextStyle::default()
+                    }
+                ),
+                span(
+                    2,
+                    3,
+                    TextStyle {
+                        code: true,
+                        ..TextStyle::default()
+                    }
+                ),
+                span(
+                    3,
+                    4,
+                    TextStyle {
+                        code_block: true,
+                        ..TextStyle::default()
+                    }
+                ),
+                span(
+                    4,
+                    5,
+                    TextStyle {
+                        blockquote: true,
+                        ..TextStyle::default()
+                    }
+                ),
+                span(
+                    5,
+                    6,
+                    TextStyle {
+                        spoiler: true,
+                        ..TextStyle::default()
+                    }
+                ),
+                span(
+                    6,
+                    10,
+                    TextStyle {
+                        link: true,
+                        ..TextStyle::default()
+                    }
+                ),
+                span(
+                    10,
+                    11,
+                    TextStyle {
+                        bold: true,
+                        ..TextStyle::default()
+                    }
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn telegram_entities_convert_utf16_offsets_over_emoji() {
+        let entities = [
+            tl::types::MessageEntityBold {
+                offset: 1,
+                length: 2,
+            }
+            .into(),
+            tl::types::MessageEntityItalic {
+                offset: 1,
+                length: 3,
+            }
+            .into(),
+        ];
+        let text = entity_list("a😀b", Some(&entities));
+        assert_eq!(text.plain(), "a😀b");
+        assert_eq!(
+            text.spans(),
+            &[
+                span(
+                    1,
+                    2,
+                    TextStyle {
+                        bold: true,
+                        italic: true,
+                        ..TextStyle::default()
+                    }
+                ),
+                span(
+                    2,
+                    3,
+                    TextStyle {
+                        italic: true,
+                        ..TextStyle::default()
+                    }
+                ),
+            ]
+        );
+
+        let split = [tl::types::MessageEntityUnderline {
+            offset: 2,
+            length: 1,
+        }
+        .into()];
+        let text = entity_list("a😀b", Some(&split));
+        assert_eq!(
+            text.spans(),
+            &[span(
+                1,
+                2,
+                TextStyle {
+                    underline: true,
+                    ..TextStyle::default()
+                }
+            )]
+        );
+    }
+
+    #[test]
+    fn telegram_entities_clamp_out_of_range_and_ignore_empty() {
+        let entities = [
+            tl::types::MessageEntityBold {
+                offset: 3,
+                length: 100,
+            }
+            .into(),
+            tl::types::MessageEntityItalic {
+                offset: 99,
+                length: 5,
+            }
+            .into(),
+            tl::types::MessageEntityUnderline {
+                offset: -2,
+                length: 4,
+            }
+            .into(),
+            tl::types::MessageEntityStrike {
+                offset: 2,
+                length: 0,
+            }
+            .into(),
+            tl::types::MessageEntityCode {
+                offset: 1,
+                length: -3,
+            }
+            .into(),
+            tl::types::MessageEntitySpoiler {
+                offset: -5,
+                length: 2,
+            }
+            .into(),
+        ];
+        let text = entity_list("hello", Some(&entities));
+        assert_eq!(
+            text.spans(),
+            &[
+                span(
+                    0,
+                    2,
+                    TextStyle {
+                        underline: true,
+                        ..TextStyle::default()
+                    }
+                ),
+                span(
+                    3,
+                    5,
+                    TextStyle {
+                        bold: true,
+                        ..TextStyle::default()
+                    }
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn telegram_unsupported_entities_remain_plain() {
+        let entities = [
+            tl::types::MessageEntityHashtag {
+                offset: 0,
+                length: 5,
+            }
+            .into(),
+            tl::types::MessageEntityBotCommand {
+                offset: 6,
+                length: 4,
+            }
+            .into(),
+            tl::types::MessageEntityEmail {
+                offset: 11,
+                length: 5,
+            }
+            .into(),
+            tl::types::MessageEntityUnknown {
+                offset: 0,
+                length: 16,
+            }
+            .into(),
+        ];
+        let text = entity_list("hello @cmd a@b.c", Some(&entities));
+        assert_eq!(text.plain(), "hello @cmd a@b.c");
+        assert!(text.spans().is_empty());
+        assert_eq!(entity_list("plain", None).plain(), "plain");
+        assert!(entity_list("plain", None).spans().is_empty());
+    }
+
+    #[test]
+    fn telegram_caption_entities_are_mapped() {
+        let entities = [tl::types::MessageEntityBold {
+            offset: 6,
+            length: 7,
+        }
+        .into()];
+        let caption = entity_list("photo caption", Some(&entities));
+        assert_eq!(caption.plain(), "photo caption");
+        assert_eq!(
+            caption.spans(),
+            &[span(
+                6,
+                13,
+                TextStyle {
+                    bold: true,
+                    ..TextStyle::default()
+                }
+            )]
+        );
     }
 
     #[test]
