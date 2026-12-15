@@ -1,7 +1,10 @@
 /// The mock provider is used for testing and demo mode.
 pub mod mock;
 pub mod telegram;
+pub mod text;
 pub mod whatsapp;
+
+pub use text::{Text, TextSpan, TextStyle};
 
 use std::{fmt::Display, str::FromStr, sync};
 
