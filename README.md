@@ -1,7 +1,6 @@
 # Welcome to Sender!
 
 <!--toc:start-->
-
 - [Welcome to Sender!](#welcome-to-sender)
   - [System requirements](#system-requirements)
     - [Requirements for **audio recording**](#requirements-for-audio-recording)
@@ -13,6 +12,9 @@
       - [Linux](#linux-1)
       - [macOS — the presenting application is identified by the **bundle](#macos-the-presenting-application-is-identified-by-the-bundle)
       - [Windows](#windows-1)
+  - [Installation](#installation)
+    - [Crates.io](#cratesio)
+    - [Releases](#releases)
   - [Features](#features)
   - [Configuration](#configuration)
     - [Example `config.toml`:](#example-configtoml)
@@ -34,7 +36,6 @@
   - [Demo](#demo)
   - [Known bugs/TODO list](#known-bugstodo-list)
   - [Inspirations](#inspirations)
-
 <!--toc:end-->
 
 Sender is an TUI app for interacting with Whatsapp AND telegram (maybe more in
@@ -117,6 +118,19 @@ grouped under and attributed to PowerShell. A real AUMID means registering a
 Start-menu shortcut, which is an install-time step rather than something the app
 can do for itself.
 
+## Installation
+
+### Crates.io
+
+This project is available in crates.io, run `cargo install send-rs --locked` to
+install the latest version
+
+### Releases
+
+The latest pre-built release can be found
+[here](https://github.com/pedromarquetti/send-rs/releases/latest)! Choose your
+platform to download the executable.
+
 ## Features
 
 - [x] _**One-Executable-app**_ - no co dependencies, one binary to rule them
@@ -125,8 +139,8 @@ can do for itself.
 - [x] Draft / Myself conversation - using wp/tg integrated self chat
 - [ ] **Formatted text** - Check Backend compatibility + implement TUI text
       message formatting
-- [ ] Help menu Popup to show keymaps
-- [ ] crates.io build - Make the binary available in `cargo install`
+- [x] Help menu Popup to show keymaps
+- [x] crates.io build - Make the binary available in `cargo install`
 - [ ] View contact/group info
 - [x] Descriptive error handling
 - [x] WhatsApp integration - Core WhatsApp integration
@@ -476,12 +490,12 @@ libraries already support but senders has not wired up yet are not listed here.
   [manual smoke test](#manual-cold-start-smoke-test) and must never run in CI:
   no credentials, QR captures, `wa.db` or `wp_cache.json` belong in the
   repository.
-- **Dependency pinning:** `whatsapp-rust` is pinned to `0.8.0` in
-  `Cargo.toml`. It builds with `default-features = false` + `sqlite-storage`
-  (system `libsqlite3`); `sqlite-storage-bundled` must stay off — it is part of
-  the crate's default features, and the bundled library would export a second
-  set of `sqlite3` symbols next to grammers-session's `libsql-ffi` and break
-  linking. CI rejects that feature combination explicitly.
+- **Dependency pinning:** `whatsapp-rust` is pinned to `0.8.0` in `Cargo.toml`.
+  It builds with `default-features = false` + `sqlite-storage` (system
+  `libsqlite3`); `sqlite-storage-bundled` must stay off — it is part of the
+  crate's default features, and the bundled library would export a second set of
+  `sqlite3` symbols next to grammers-session's `libsql-ffi` and break linking.
+  CI rejects that feature combination explicitly.
 
 ## Built with
 

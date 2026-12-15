@@ -24,9 +24,59 @@ jobs:
     with:
       version: ${{ needs.ci.outputs.version }}
 
+  publish-crate:
+    name: Publish to crates.io
+    needs: [ci, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: release
+    permissions:
+      contents: read
+      id-token: write # required for crates.io OIDC
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y libasound2-dev libsqlite3-dev pkg-config
+      - name: Validate tag and read version
+        id: check
+        env:
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.ci.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "$TAG" != "v$VERSION" ]; then
+            echo "Tag $TAG does not match Cargo.toml version $VERSION" >&2
+            exit 1
+          fi
+          status="$(curl -s -o /dev/null -w '%{http_code}' https://crates.io/api/v1/crates/send-rs)"
+          if [ "$status" = "404" ]; then
+            echo "::error::send-rs does not exist on crates.io yet; do the bootstrap publish first"
+            exit 1
+          fi
+          if curl -fsS "https://crates.io/api/v1/crates/send-rs/$VERSION" >/dev/null; then
+            echo "already_published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "already_published=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Authenticate with crates.io
+        if: steps.check.outputs.already_published != 'true'
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: cargo publish
+        if: steps.check.outputs.already_published != 'true'
+        run: cargo publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
   publish:
     name: Publish release
-    needs: [ci, build]
+    needs: [ci, build, publish-crate]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

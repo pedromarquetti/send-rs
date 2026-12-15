@@ -10,6 +10,7 @@
     - [Big Changes (New Features, Architectural Changes, Refactors)](#big-changes-new-features-architectural-changes-refactors)
   - [4. Rust Quality & Testing Standards](#4-rust-quality-testing-standards)
   - [5. Commit Message Conventions](#5-commit-message-conventions)
+  - [6. Release Process (Maintainers)](#6-release-process-maintainers)
 
 <!--toc:end-->
 
@@ -100,21 +101,36 @@ For minor updates, you can jump straight to creating a Pull Request:
 To keep `send-rs` robust and maintainable, all PRs must adhere to standard Rust
 tooling and checks:
 
+**Build prerequisites:** Linux needs `libasound2-dev`, `libsqlite3-dev`, and
+`pkg-config`; macOS needs Xcode Command Line Tools (plus system SQLite and
+`pkg-config` if `libsqlite3-sys` cannot find it); Windows needs vcpkg with
+`sqlite3:x64-windows-static` and `VCPKGRS_TRIPLET=x64-windows-static`. Video
+playback uses `ffmpeg` and `ffprobe` on `PATH`. Do not enable `whatsapp-rust`'s
+`sqlite-storage-bundled` feature — it collides with `grammers-session`'s SQLite
+at link time.
+
 1. **Format Code:**\
    Ensure your code matches the project styling by running:
    ```bash
-   cargo fmt
+   cargo fmt --all
+   cargo fmt --all -- --check
    ```
 2. **Run Linter:**\
-   Check for warnings or bad practices using Clippy:
+   Check for warnings or bad practices using Clippy (the CI command):
    ```bash
-   cargo clippy -- -D warnings
+   cargo clippy --locked --all-targets --all-features -- -D warnings
    ```
 3. **Pass Tests:**\
    Ensure existing tests pass and add new unit/integration tests for your
    changes where appropriate:
    ```bash
-   cargo test
+   cargo test --locked --all-targets
+   ```
+4. **Verify the package:**\
+   Run from a clean tree; this builds the crate exactly as crates.io receives
+   it (CI runs the same check):
+   ```bash
+   cargo publish --dry-run --locked
    ```
 
 ---
@@ -131,6 +147,26 @@ Clear commit messages help maintainers review changes quickly:
   - `docs:` for documentation updates
   - `refactor:` for code restructuring without behavior changes
   - `test:` for adding or updating tests
+  - `ci:` for CI, release, and workflow changes
+
+---
+
+## 6. Release Process (Maintainers)
+
+1. Update `[package] version` in `Cargo.toml` and run `cargo check --locked` so
+   the root `send-rs` entry in `Cargo.lock` follows. Update README/install
+   documentation if build prerequisites changed.
+2. Run the full check suite in section 4 on a clean tree, including
+   `cargo publish --dry-run --locked`.
+3. Commit, create the matching tag (`vX.Y.Z`), and push the tag. The pre-push
+   hook rejects a tag whose version does not match `Cargo.toml`.
+4. Pushing the tag runs `.github/workflows/release.yml`: CI and package
+   verification, multi-OS release builds, `publish-crate` (crates.io via OIDC in
+   the `release` environment), and GitHub release creation. If the version is
+   already on crates.io, the upload steps skip and the release still completes.
+5. Never move or delete a released tag; publish a new version instead. Do not
+   rename `release.yml` or the `release` environment without updating crates.io
+   Trusted Publishing.
 
 ---
 

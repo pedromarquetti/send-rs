@@ -7,16 +7,41 @@ types.
 
 ## Commands
 
-- `cargo build` — compile (no network needed for build)
-- `cargo test` — all tests are inline `#[cfg(test)]` modules; run fully offline.
-  There are no integration/network tests. `cargo test` must pass before
-  finishing.
-- `cargo clippy -- -D warnings` — required; keep it clean (the repo treats
-  clippy as a gate).
+- `cargo fmt --all -- --check` — formatting gate.
+- `cargo test --locked --all-targets` — all tests are inline `#[cfg(test)]`
+  modules; run fully offline. There are no integration/network tests. Must pass
+  before finishing.
+- `cargo clippy --locked --all-targets --all-features -- -D warnings` — required
+  clippy gate (the exact command CI runs).
+- `cargo publish --dry-run --locked` — publishability gate; packages the crate
+  and builds it from the packaged sources (run from a clean tree, like CI).
+- `cargo build --locked --release --bin send-rs` — release binary.
 - `cargo run` — requires Telegram `api_id`/`api_hash`
   (`~/.config/senders/config.toml`) or it will skip Telegram. Logs append to
   `~/.local/share/sender/sender.log` (`tracing`, level controlled by
   `RUST_LOG`).
+
+## Release / publishing
+
+- `Cargo.toml` `[package] version` must match the release tag `vX.Y.Z`; after a
+  version bump run `cargo check` so the root `send-rs` entry in `Cargo.lock`
+  follows. `.githooks/pre-push` rejects a tag that disagrees with `Cargo.toml`.
+- Pushing a `v*.*.*` tag runs `.github/workflows/release.yml`: CI (including
+  the package dry-run), multi-OS release builds, `publish-crate` to crates.io
+  via OIDC using the GitHub environment `release`, then the GitHub release.
+  The publish steps are guarded at step level and skip when the version already
+  exists; keep `release.yml` and the `release` environment name aligned with
+  crates.io Trusted Publishing, and do not add a token secret for the OIDC
+  path.
+- crates.io builds the source locally on install. Keep the documented build
+  prerequisites accurate when dependencies change: Linux
+  `libasound2-dev`/`libsqlite3-dev`/`pkg-config`, macOS system SQLite/pkg-config
+  when `libsqlite3-sys` needs it, Windows vcpkg `sqlite3:x64-windows-static`
+  with `VCPKGRS_TRIPLET=x64-windows-static`; `ffmpeg`/`ffprobe` are runtime-only
+  for video.
+- Keep the `Cargo.toml` publish metadata and `exclude` list intact so
+  development files (`.github/`, `.githooks/`, `AGENTS.md`, `*-plan.md`,
+  `justfile`) stay out of the published crate.
 
 ## Concepts
 
