@@ -325,10 +325,14 @@ impl StatefulWidget for ChatWidget<'_> {
 
         let write_title = match compose_context {
             Some(msg) if state.pending_edit.is_some() => {
-                format!(" Write - Editing {} ", msg.text)
+                format!(" Write - Editing {} ", msg.text.plain())
             }
             Some(msg) if state.pending_reply.is_some() => {
-                format!(" Write - Replying to '{}': {} ", msg.sender, msg.text)
+                format!(
+                    " Write - Replying to '{}': {} ",
+                    msg.sender,
+                    msg.text.plain()
+                )
             }
             _ => " Write ".to_string(),
         };
@@ -466,8 +470,8 @@ fn message_lines(
         Some(media) => {
             let caption = media
                 .caption
-                .as_deref()
-                .map(str::trim)
+                .as_ref()
+                .map(|caption| caption.plain().trim())
                 .filter(|c| !c.is_empty());
 
             match caption {
@@ -505,7 +509,7 @@ fn message_lines(
         }
         None => {
             let mut lines: Vec<Line> = Vec::new();
-            let mut text_lines = message.text.lines();
+            let mut text_lines = message.text.plain().lines();
 
             if let Some(first) = text_lines.next() {
                 let first_chunks = if text_avail > 0 {
@@ -682,7 +686,7 @@ mod tests {
         let mut msg = message("ignored by the media render path");
         msg.media = Some(MessageMedia {
             kind,
-            caption: caption.map(str::to_string),
+            caption: caption.map(Into::into),
             file_name: None,
         });
         msg

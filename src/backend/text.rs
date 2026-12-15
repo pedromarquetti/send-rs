@@ -7,7 +7,8 @@
 // The shared type is wired into message/outbound payload fields in phase 2.
 
 use std::{
-    fmt::{self, Display}, ops::{self, Deref},
+    fmt::{self, Display},
+    ops::{self, Deref},
 };
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeMap};

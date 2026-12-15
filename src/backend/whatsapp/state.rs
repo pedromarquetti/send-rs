@@ -1,4 +1,4 @@
-use crate::backend::{BackendError, Chat, ChatId, Message, MessageId};
+use crate::backend::{BackendError, Chat, ChatId, Message, MessageId, Text};
 
 use super::convert::{resolve_conversation_name, resolve_sender_name};
 use super::ids::{fold_lid_key, is_self_chat};
@@ -103,7 +103,7 @@ pub(super) struct WhatsAppState {
     /// [`PENDING_EDIT_LIMIT`], since an edit whose base never arrives is not
     /// worth keeping.
     #[serde(skip)]
-    pub(super) pending_edits: HashMap<(MessageId, ChatId), String>,
+    pub(super) pending_edits: HashMap<(MessageId, ChatId), Text>,
     /// Raw inbound message protos keyed by stanza id, remembered so a reply
     /// can carry the quoted preview (`ContextInfo.quoted_message`) the way
     /// WA Web does. Runtime-only (the proto does not survive serialization)
@@ -368,14 +368,14 @@ impl WhatsAppState {
         &mut self,
         chat: &ChatId,
         id: &MessageId,
-        text: &str,
+        text: &Text,
     ) -> Option<Message> {
         let existing = self
             .history
             .get_mut(chat)?
             .iter_mut()
             .find(|m| m.message_id == *id)?;
-        existing.text = text.to_string();
+        existing.text = text.clone();
         let updated = existing.clone();
         self.refresh_last_message_ts(chat);
         Some(updated)
@@ -410,14 +410,15 @@ impl WhatsAppState {
             .map(|id| MessageId(id.to_string()))
             .unwrap_or_else(|| MessageId(info.id.to_string()));
 
-        let new_text = wa_msg
-            .protocol_message
-            .as_option()
-            .and_then(|pm| pm.edited_message.as_option())
-            .and_then(|m| m.get_base_message().text_content())
-            .or_else(|| wa_msg.get_base_message().text_content())
-            .unwrap_or("")
-            .to_string();
+        let new_text = Text::from(
+            wa_msg
+                .protocol_message
+                .as_option()
+                .and_then(|pm| pm.edited_message.as_option())
+                .and_then(|m| m.get_base_message().text_content())
+                .or_else(|| wa_msg.get_base_message().text_content())
+                .unwrap_or(""),
+        );
 
         if new_text.is_empty() {
             return None;
@@ -441,7 +442,7 @@ impl WhatsAppState {
     pub(super) fn apply_deferred_edits(&mut self, chat: &ChatId) -> Vec<Message> {
         // Resolved before applying: an edit mutates `history` and drops its
         // own `pending_edits` entry, so the candidate set is collected first.
-        let ready: Vec<(MessageId, String)> = self
+        let ready: Vec<(MessageId, Text)> = self
             .pending_edits
             .iter()
             .filter(|((_, pending_chat), _)| pending_chat == chat)

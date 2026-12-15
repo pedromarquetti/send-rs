@@ -162,7 +162,7 @@ mod tests {
             chat_id: ChatId::Myself,
             sender: if from_me { "You".into() } else { "Them".into() },
             author_id: None,
-            text: "hello".to_string(),
+            text: "hello".into(),
             timestamp: 0,
             from_me,
             msg_actions: Vec::new(),

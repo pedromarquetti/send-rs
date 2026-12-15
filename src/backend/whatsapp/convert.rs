@@ -1,4 +1,4 @@
-use crate::backend::{ChatId, Message, MessageAction, MessageId, ReplyContext};
+use crate::backend::{ChatId, Message, MessageAction, MessageId, ReplyContext, Text};
 
 use super::media::handle_wa_media;
 use super::state::WhatsAppState;
@@ -47,12 +47,9 @@ pub(super) fn to_senders_msg(
             .caption
             .clone()
             .filter(|c| !c.trim().is_empty())
-            .unwrap_or_else(|| format!("{}, click to show", media.kind.label()))
+            .unwrap_or_else(|| format!("{}, click to show", media.kind.label()).into())
     } else {
-        msg.get_base_message()
-            .text_content()
-            .unwrap_or("")
-            .to_string()
+        Text::from(msg.get_base_message().text_content().unwrap_or(""))
     };
 
     // INFO: view stanza definition in reply_stanza_id function docs

@@ -1,4 +1,4 @@
-use crate::backend::{MediaKind, MessageMedia};
+use crate::backend::{MediaKind, MessageMedia, Text};
 
 use whatsapp_rust::prelude::MessageExt;
 use whatsapp_rust::wacore::download::MediaType;
@@ -189,7 +189,7 @@ pub(super) fn handle_wa_media(msg: &WaMessage) -> Option<MessageMedia> {
         return None;
     };
 
-    let caption = base.get_caption().map(str::to_string);
+    let caption = base.get_caption().map(Text::from);
 
     let file_name = base
         .document_message

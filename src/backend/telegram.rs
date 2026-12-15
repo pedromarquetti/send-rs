@@ -3,7 +3,7 @@ use crate::helpers::relative;
 
 use super::{
     BackendError, BackendEvent, Chat, ChatId, LoginStepState, MediaKind, Message, MessageAction,
-    MessageId, MessageMedia, Messenger, ReplyContext,
+    MessageId, MessageMedia, Messenger, ReplyContext, Text,
 };
 use anyhow::Result;
 use grammers_client::client::UpdatesConfiguration;
@@ -104,7 +104,7 @@ fn telegram_media_kind(msg: &message::Message) -> Option<MediaKind> {
 
 fn telegram_message_media(msg: &message::Message) -> Option<MessageMedia> {
     let kind = telegram_media_kind(msg)?;
-    let caption = (!msg.text().trim().is_empty()).then(|| msg.text().to_string());
+    let caption = (!msg.text().trim().is_empty()).then(|| Text::from(msg.text()));
 
     // Document-backed media carry a file name; Photos do not.
     let file_name = match msg.media() {
@@ -119,15 +119,15 @@ fn telegram_message_media(msg: &message::Message) -> Option<MessageMedia> {
     })
 }
 
-fn telegram_message_text(msg: &message::Message) -> String {
+fn telegram_message_text(msg: &message::Message) -> Text {
     if let Some(media) = telegram_message_media(msg) {
         return media
             .caption
             .filter(|caption| !caption.trim().is_empty())
-            .unwrap_or_else(|| format!("{}, click to show", media.kind.label()));
+            .unwrap_or_else(|| format!("{}, click to show", media.kind.label()).into());
     }
 
-    msg.text().to_string()
+    Text::from(msg.text())
 }
 
 fn telegram_message_sender(msg: &message::Message, from_me: bool) -> String {
@@ -164,26 +164,11 @@ fn normalize_telegram_message(
 
     let text = match &media {
         Some(media) => match media.caption.clone() {
-            Some(caption) => {
-                format!("{}: {}", media.kind.label(), caption)
-            }
-            None => {
-                format!("{}, click to show", media.kind.label())
-            }
+            Some(caption) => format!("{}: {}", media.kind.label(), caption).into(),
+            None => format!("{}, click to show", media.kind.label()).into(),
         },
-        None => msg.text().to_string(),
+        None => Text::from(msg.text()),
     };
-
-    // let text = media
-    //     .as_ref()
-    //     .and_then(|media| media.caption.clone())
-    //     .filter(|caption| !caption.trim().is_empty())
-    //     .unwrap_or_else(|| {
-    //         media
-    //             .as_ref()
-    //             .map(|media| format!("{}, click to show", media.kind.label()))
-    //             .unwrap_or_else(|| msg.text().to_string())
-    //     });
 
     Message {
         message_id: telegram_message_id(msg),
@@ -479,7 +464,8 @@ impl TelegramMessenger {
                                         let sender = telegram_message_sender(&msg, from_me);
                                         let text = telegram_message_text(&msg);
 
-                                        let text_preview: String = text.chars().take(80).collect();
+                                        let text_preview: String =
+                                            text.plain().chars().take(80).collect();
                                         debug!(
                                             sender,
                                             chat_id = ?chat_id,
@@ -958,7 +944,7 @@ async fn reply_context(_client: &Client, msg: &message::Message) -> Option<Reply
             .to_string()
     };
 
-    let text = target.text().to_string();
+    let text = Text::from(target.text());
     let timestamp = target.date().timestamp();
 
     Some(ReplyContext {
@@ -1263,7 +1249,7 @@ impl Messenger for TelegramMessenger {
 
         let input = match msg {
             OutboundMessage::Text { text } => {
-                let mut input = message::InputMessage::new().text(text.to_string());
+                let mut input = message::InputMessage::new().text(text.plain().to_string());
                 if let Some(reply_id) = reply_id {
                     input = input.reply_to(Some(reply_id));
                 }
@@ -1281,7 +1267,10 @@ impl Messenger for TelegramMessenger {
                     .await
                     .map_err(|e| BackendError::Other(format!("Telegram: upload failed: {e}")))?;
 
-                let caption = caption.clone().unwrap_or_default();
+                let caption = caption
+                    .as_ref()
+                    .map(|caption| caption.plain().to_string())
+                    .unwrap_or_default();
                 let mut input = match *kind {
                     MediaKind::Image => message::InputMessage::new().text(caption).photo(uploaded),
                     MediaKind::Audio { .. }
@@ -1345,7 +1334,7 @@ impl Messenger for TelegramMessenger {
         Ok(())
     }
 
-    async fn edit(&self, chat: &ChatId, id: &MessageId, text: &str) -> Result<(), BackendError> {
+    async fn edit(&self, chat: &ChatId, id: &MessageId, text: &Text) -> Result<(), BackendError> {
         let bare_id = match chat {
             ChatId::Telegram(id) => *id,
             _ => return Err(BackendError::Other("not a Telegram chat".into())),
@@ -1356,7 +1345,7 @@ impl Messenger for TelegramMessenger {
 
         let peer_ref = self.resolve_chat_peer(bare_id).await?;
 
-        let input = message::InputMessage::new().text(text.to_string());
+        let input = message::InputMessage::new().text(text.plain().to_string());
         let client = self.current_client().await;
 
         client.edit_message(peer_ref, msg_id, input).await?;

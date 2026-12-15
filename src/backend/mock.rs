@@ -2,7 +2,7 @@ use crate::helpers::now;
 
 use super::{
     BackendError, BackendEvent, Chat, ChatId, MediaKind, Message, MessageAction, MessageId,
-    MessageMedia, Messenger, ReplyContext,
+    MessageMedia, Messenger, ReplyContext, Text,
 };
 #[cfg(test)]
 use super::{MessengerKind, Provider};
@@ -83,7 +83,7 @@ impl MockMessenger {
                     chat_id: chat.clone(),
                     sender: format!("{name} Mock"),
                     author_id: None,
-                    text: format!("simulated incoming message #{n}"),
+                    text: format!("simulated incoming message #{n}").into(),
                     timestamp: now(),
                     from_me: false,
                     msg_actions: Vec::new(),
@@ -213,7 +213,7 @@ impl Messenger for MockMessenger {
                 let text = caption
                     .clone()
                     .filter(|c| !c.trim().is_empty())
-                    .unwrap_or_else(|| format!("{}, click to show", kind.label()));
+                    .unwrap_or_else(|| format!("{}, click to show", kind.label()).into());
                 (text, media)
             }
         };
@@ -291,7 +291,7 @@ impl Messenger for MockMessenger {
         Ok(())
     }
 
-    async fn edit(&self, chat: &ChatId, id: &MessageId, text: &str) -> Result<(), BackendError> {
+    async fn edit(&self, chat: &ChatId, id: &MessageId, text: &Text) -> Result<(), BackendError> {
         let mut state = self
             .state
             .lock()
@@ -299,7 +299,7 @@ impl Messenger for MockMessenger {
         if let Some(msgs) = state.history.get_mut(chat)
             && let Some(m) = msgs.iter_mut().find(|m| m.message_id == *id)
         {
-            m.text = text.to_string();
+            m.text = text.clone();
         }
         Ok(())
     }
@@ -365,11 +365,11 @@ impl Messenger for MockMessenger {
 }
 
 impl MockMessenger {
-    fn spawn_echo(&self, chat: ChatId, text: &str, media: Option<MessageMedia>) {
+    fn spawn_echo(&self, chat: ChatId, text: &Text, media: Option<MessageMedia>) {
         let tx = self.tx.clone();
         let state = self.state.clone();
         let sender = ECHO_SENDER.to_string();
-        let text = text.to_string();
+        let text = text.clone();
         tokio::spawn(async move {
             sleep(Duration::from_millis(150)).await;
             let Ok(mut state) = state.lock() else {

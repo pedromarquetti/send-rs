@@ -4,7 +4,7 @@ use ratatui::crossterm::event::KeyEvent;
 use ratatui::widgets::ListState;
 use tracing::{debug, trace, warn};
 
-use crate::backend::{Chat, ChatId, Message, MessageId};
+use crate::backend::{Chat, ChatId, Message, MessageId, Text};
 use crate::tui::search::SearchState;
 
 pub mod chat_list;
@@ -308,7 +308,7 @@ impl ChatState {
                 open.history
                     .iter()
                     .enumerate()
-                    .filter(|(_, message)| message.text.to_lowercase().contains(needle))
+                    .filter(|(_, message)| message.text.plain().to_lowercase().contains(needle))
                     .map(|(idx, _)| idx)
                     .collect()
             })
@@ -428,14 +428,14 @@ impl ChatState {
     }
 
     /// Update the text of a message already shown in the open chat.
-    pub fn update_message_text(&mut self, id: &MessageId, text: &str) -> bool {
+    pub fn update_message_text(&mut self, id: &MessageId, text: &Text) -> bool {
         if let Some(open) = &mut self.open_chat
             && let Some(message) = open
                 .history
                 .iter_mut()
                 .find(|message| message.message_id == *id)
         {
-            message.text = text.to_string();
+            message.text = text.clone();
             self.refresh_message_search_if_active();
             true
         } else {

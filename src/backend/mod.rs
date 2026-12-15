@@ -245,7 +245,7 @@ impl std::fmt::Display for MessageId {
 pub struct ReplyContext {
     pub id: MessageId,
     pub sender: String,
-    pub text: String,
+    pub text: Text,
     pub timestamp: i64,
 }
 
@@ -308,7 +308,7 @@ impl MediaKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageMedia {
     pub kind: MediaKind,
-    pub caption: Option<String>,
+    pub caption: Option<Text>,
     pub file_name: Option<String>,
 }
 
@@ -316,7 +316,7 @@ pub struct MessageMedia {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutboundMessage {
     Text {
-        text: String,
+        text: Text,
     },
     /// Media used to send any type of [`MediaKind`]; voice-note recordings ride
     /// this variant (`MediaKind::Audio` with `is_voice: true`).
@@ -324,7 +324,7 @@ pub enum OutboundMessage {
         kind: MediaKind,
         data: sync::Arc<[u8]>,
         file_name: String,
-        caption: Option<String>,
+        caption: Option<Text>,
     },
 }
 
@@ -339,7 +339,7 @@ pub struct Message {
     #[serde(default)]
     // TODO: check if this field can be merged with `sender`
     pub author_id: Option<String>,
-    pub text: String,
+    pub text: Text,
     pub timestamp: i64,
     pub from_me: bool,
     pub msg_actions: Vec<MessageAction>,
@@ -512,7 +512,7 @@ pub trait Messenger: Send + Sync {
     /// Delete an already-sent message.
     async fn delete(&self, chat: &ChatId, id: &MessageId) -> Result<(), BackendError>;
     /// Edit an already-sent message, replacing its text.
-    async fn edit(&self, chat: &ChatId, id: &MessageId, text: &str) -> Result<(), BackendError>;
+    async fn edit(&self, chat: &ChatId, id: &MessageId, text: &Text) -> Result<(), BackendError>;
     /// Raw, decrypted media bytes for a message, fetched on demand. Returns
     /// `Ok(None)` when the message has no fetchable media. Nothing is cached.
     async fn media_bytes(
@@ -688,7 +688,7 @@ impl MessengerKind {
         , async fn reply_context(&self, chat: &ChatId, message_id: &MessageId) -> Result<Option<ReplyContext>, BackendError> ;
         , async fn send(&self, chat: &ChatId, msg: &OutboundMessage, reply_to: Option<MessageId>) -> Result<Message, BackendError> ;
         , async fn delete(&self, chat: &ChatId, id: &MessageId) -> Result<(), BackendError> ;
-        , async fn edit(&self, chat: &ChatId, id: &MessageId, text: &str) -> Result<(), BackendError> ;
+        , async fn edit(&self, chat: &ChatId, id: &MessageId, text: &Text) -> Result<(), BackendError> ;
         , async fn media_bytes(&self, chat: &ChatId, message_id: &MessageId) -> Result<Option<Vec<u8>>, BackendError> ;
         , fn subscribe(&self) -> broadcast::Receiver<BackendEvent> ;
         , async fn start(&self) -> Result<(), BackendError> ;

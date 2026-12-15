@@ -75,7 +75,7 @@ fn build_msg(id: &str, text: &str, chat: &ChatId, from_me: bool) -> Message {
         chat_id: chat.clone(),
         sender: "Alice".into(),
         author_id: None,
-        text: text.to_string(),
+        text: text.into(),
         timestamp: 1000,
         from_me,
         msg_actions: message_actions(from_me),
@@ -1169,7 +1169,7 @@ fn edit_message_text_rewrites_stored_message_and_refreshes_preview() {
     });
 
     let updated = st
-        .edit_message_text(&chat, &MessageId("orig-1".into()), "after")
+        .edit_message_text(&chat, &MessageId("orig-1".into()), &"after".into())
         .expect("found");
     assert_eq!(updated.text, "after");
     assert_eq!(updated.message_id, MessageId("orig-1".into()));
@@ -1186,7 +1186,7 @@ fn edit_message_text_ignores_unknown_message() {
         vec![build_msg("orig-1", "before", &chat, false)],
     );
     assert!(
-        st.edit_message_text(&chat, &MessageId("nope".into()), "after")
+        st.edit_message_text(&chat, &MessageId("nope".into()), &"after".into())
             .is_none()
     );
     assert_eq!(st.history[&chat][0].text, "before");
@@ -1664,7 +1664,7 @@ async fn cached_voice_note_gains_a_media_ref_on_resync() {
         chat_id: ChatId::WhatsApp(chat_id.to_string()),
         sender: "Alice".into(),
         author_id: None,
-        text: String::new(),
+        text: "".into(),
         timestamp: 1000,
         from_me: false,
         msg_actions: Vec::new(),
@@ -3602,7 +3602,7 @@ async fn write_operations_surface_not_authenticated_instead_of_success() {
         "send must not report success while logged out"
     );
     assert!(matches!(
-        messenger.edit(&chat, &id, "x").await,
+        messenger.edit(&chat, &id, &"x".into()).await,
         Err(BackendError::NotAuthenticated)
     ));
     assert!(matches!(

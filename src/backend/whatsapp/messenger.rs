@@ -1,6 +1,6 @@
 use crate::backend::{
     AuthSteps, BackendError, BackendEvent, Chat, ChatId, LoginStepState, MediaKind, Message,
-    MessageId, MessageMedia, Messenger, OutboundMessage, ReplyContext,
+    MessageId, MessageMedia, Messenger, OutboundMessage, ReplyContext, Text,
 };
 use crate::config::Config;
 use crate::helpers::now;
@@ -680,9 +680,10 @@ impl Messenger for WhatsAppMessenger {
         let (text_content, message, media, media_ref) = match msg {
             OutboundMessage::Text { text } => {
                 let content = text.clone();
+                let wire_text = text.plain().to_string();
                 let wa_msg = match reply_ctx {
-                    Some(context) => wa::Message::text_with_context(text.clone(), context),
-                    None => wa::Message::text(text.clone()),
+                    Some(context) => wa::Message::text_with_context(wire_text, context),
+                    None => wa::Message::text(wire_text),
                 };
                 (content, wa_msg, None, None)
             }
@@ -723,7 +724,7 @@ impl Messenger for WhatsAppMessenger {
                         streaming_sidecar: upload.streaming_sidecar,
                     },
                     file_name,
-                    caption.as_deref(),
+                    caption.as_ref().map(Text::plain),
                     reply_ctx,
                 )?;
                 let media = Some(MessageMedia {
@@ -739,7 +740,7 @@ impl Messenger for WhatsAppMessenger {
                 let text_content = caption
                     .clone()
                     .filter(|c| !c.trim().is_empty())
-                    .unwrap_or_else(|| format!("{}, click to show", kind.label()));
+                    .unwrap_or_else(|| format!("{}, click to show", kind.label()).into());
 
                 (text_content, message, media, media_ref)
             }
@@ -779,7 +780,7 @@ impl Messenger for WhatsAppMessenger {
             chat = ?sent.chat_id,
             from_me =sent.from_me,
             reply_to_id = ?sent.reply_to_id,
-            content = sent.text,
+            content = sent.text.plain(),
             sender = sent.sender,
             author_id = ?sent.author_id,
             sender = sent.sender,
@@ -886,7 +887,7 @@ impl Messenger for WhatsAppMessenger {
         Ok(())
     }
 
-    async fn edit(&self, chat: &ChatId, id: &MessageId, text: &str) -> Result<(), BackendError> {
+    async fn edit(&self, chat: &ChatId, id: &MessageId, text: &Text) -> Result<(), BackendError> {
         self.check_logged_in().await?;
 
         let ChatId::WhatsApp(jid_str) = chat else {
@@ -902,7 +903,7 @@ impl Messenger for WhatsAppMessenger {
             .edit_message_raw(
                 jid,
                 id.to_string(),
-                wa::Message::text(text.to_string()),
+                wa::Message::text(text.plain().to_string()),
                 whatsapp_rust::EditOptions::default(),
             )
             .await

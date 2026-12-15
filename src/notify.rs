@@ -143,14 +143,15 @@ pub fn to_notice(
         provider.name()
     };
 
-    let body = match message.text.trim().is_empty() {
-        false => message.text.clone(),
+    let body = match message.text.plain().trim().is_empty() {
+        false => message.text.plain().to_string(),
         // No text: name the media so the notification is not blank.
         true => match message.media.as_ref() {
             None => String::new(),
             Some(media) => match media
                 .caption
-                .as_deref()
+                .as_ref()
+                .map(|caption| caption.plain())
                 .filter(|caption| !caption.trim().is_empty())
             {
                 Some(caption) => format!("{}: {caption}", media.kind.label()),

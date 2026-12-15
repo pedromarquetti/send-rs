@@ -1377,7 +1377,10 @@ impl App {
             return;
         };
 
-        match self.state.copy_to_clipboard(message.text) {
+        match self
+            .state
+            .copy_to_clipboard(message.text.plain().to_string())
+        {
             Ok(()) => self
                 .state
                 .create_popup(PopupKind::Info(String::from("Copied to clipboard!"))),
@@ -2523,7 +2526,7 @@ mod tests {
             chat_id: ChatId::Myself,
             sender: "Maria".into(),
             author_id: None,
-            text: String::new(),
+            text: "".into(),
             timestamp: 100,
             from_me: false,
             msg_actions: vec![MessageAction::Reply, MessageAction::Delete],

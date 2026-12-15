@@ -36,7 +36,7 @@ impl Debug for ConfirmAction {
                 // Never dump the media byte buffer into a debug line.
                 let outgoing = match outgoing {
                     OutboundMessage::Text { text } => {
-                        format!("Text {{ chars: {} }}", text.chars().count())
+                        format!("Text {{ chars: {} }}", text.plain().chars().count())
                     }
                     OutboundMessage::Media {
                         kind,
@@ -356,7 +356,7 @@ impl StatefulWidget for &mut PopUp {
                     {
                         content_lines.push(Line::from(Span::raw("")));
 
-                        for text_line in caption.lines() {
+                        for text_line in caption.plain().lines() {
                             let chunks = wrap_text(text_line, content_width);
                             for chunk in chunks {
                                 content_lines.push(Line::from(Span::raw(chunk)));
@@ -379,7 +379,7 @@ impl StatefulWidget for &mut PopUp {
                         Style::default().fg(Color::DarkGray),
                     )));
 
-                    for text_line in reply.text.lines() {
+                    for text_line in reply.text.plain().lines() {
                         let chunks = wrap_text(text_line, content_width);
                         for chunk in chunks {
                             content_lines.push(Line::from(Span::styled(
@@ -392,7 +392,7 @@ impl StatefulWidget for &mut PopUp {
                 }
 
                 if msg.media.is_none() {
-                    for text_line in msg.text.lines() {
+                    for text_line in msg.text.plain().lines() {
                         let chunks = wrap_text(text_line, content_width);
                         if chunks.is_empty() {
                             content_lines.push(Line::from(Span::raw("")));
@@ -484,10 +484,10 @@ impl StatefulWidget for &mut PopUp {
                 if let Some(caption) = msg
                     .media
                     .as_ref()
-                    .and_then(|media| media.caption.clone())
+                    .and_then(|media| media.caption.as_ref())
                     .filter(|caption| !caption.trim().is_empty())
                 {
-                    Paragraph::new(caption)
+                    Paragraph::new(caption.plain().to_string())
                         .scroll((state.scroll_idx as u16, 0))
                         .wrap(widgets::Wrap { trim: false })
                         .render(split_hor[1], buf);
@@ -564,10 +564,10 @@ impl StatefulWidget for &mut PopUp {
                 if let Some(caption) = msg
                     .media
                     .as_ref()
-                    .and_then(|media| media.caption.clone())
+                    .and_then(|media| media.caption.as_ref())
                     .filter(|caption| !caption.trim().is_empty())
                 {
-                    Paragraph::new(caption)
+                    Paragraph::new(caption.plain().to_string())
                         .scroll((state.scroll_idx as u16, 0))
                         .wrap(widgets::Wrap { trim: false })
                         .render(split_hor[1], buf);
@@ -684,10 +684,10 @@ impl StatefulWidget for &mut PopUp {
                 if let Some(caption_line) = msg
                     .media
                     .as_ref()
-                    .and_then(|media| media.caption.clone())
+                    .and_then(|media| media.caption.as_ref())
                     .filter(|caption| !caption.trim().is_empty())
                 {
-                    Paragraph::new(caption_line)
+                    Paragraph::new(caption_line.plain().to_string())
                         // TODO: add universal scrollbar + scroll limits for captions
                         // in media:
                         // 1. currently the user can scroll more than the actual

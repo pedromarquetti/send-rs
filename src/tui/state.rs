@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use crate::audio::{self, MicCaptureBox};
 use crate::backend::{
     BackendError, BackendEvent, Chat, ChatId, LoginStepState, MediaKind, Message, MessageId,
-    MessageMedia, MessengerKind, OutboundMessage, Provider,
+    MessageMedia, MessengerKind, OutboundMessage, Provider, Text,
 };
 use crate::config::{Config, Keymap};
 use crate::notify::{Notice, to_notice};
@@ -995,7 +995,7 @@ impl AppState {
     }
 
     pub async fn send_message(&mut self) {
-        let text = self.write.lines().join("\n");
+        let text = Text::from(self.write.lines().join("\n"));
         if text.trim().is_empty() {
             return;
         }
@@ -1404,7 +1404,7 @@ impl AppState {
         }
 
         self.write.clear();
-        self.write.insert_str(&msg.text);
+        self.write.insert_str(msg.text.plain());
         self.chat_state.pending_edit = Some(msg);
         self.chat_state.pending_reply = None;
         self.focus = Focus::Write;
@@ -2153,7 +2153,7 @@ impl AppState {
                     self.chat_state.mark_read(&message.chat_id);
                 }
 
-                let text_preview: String = message.text.chars().take(60).collect();
+                let text_preview: String = message.text.plain().chars().take(60).collect();
 
                 debug!(
                     chat = ?message.chat_id,
@@ -5076,7 +5076,7 @@ mod tests {
             &self,
             _chat: &ChatId,
             _id: &MessageId,
-            _text: &str,
+            _text: &Text,
         ) -> Result<(), BackendError> {
             Ok(())
         }
@@ -5850,7 +5850,7 @@ mod tests {
             chat_id: ChatId::Myself,
             sender: "Maria".into(),
             author_id: None,
-            text: String::new(),
+            text: "".into(),
             timestamp: 100,
             from_me: false,
             msg_actions: Vec::new(),
