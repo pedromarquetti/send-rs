@@ -14,8 +14,6 @@ impl Text {
     }
 
     /// Serialize styled text into the canonical markdown-like markup.
-    // Each backend still sends plain text until the outbound phase; the TUI
-    // edit loader will use this serializer then.
     pub fn to_markup(&self) -> String {
         serialize_markup(self)
     }

@@ -845,6 +845,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn send_and_edit_preserve_styled_text_and_echo_it() {
+        let mock = MockMessenger::new("Telegram");
+        let mut rx = mock.subscribe();
+        let echo = mock.echo_chat.clone();
+        let text = Text::from_markup("*bold* _italic_");
+
+        let sent = mock
+            .send(
+                &echo,
+                &crate::backend::OutboundMessage::Text { text: text.clone() },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(sent.text, text);
+
+        let history = mock.history(&echo).await.unwrap();
+        assert_eq!(history.last().unwrap().text, text);
+
+        let echoed = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match rx.recv().await {
+                    Ok(BackendEvent::MessageReceived(msg))
+                        if !msg.from_me && msg.chat_id == echo =>
+                    {
+                        break msg;
+                    }
+                    Ok(_) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => panic!("channel closed before echo"),
+                }
+            }
+        })
+        .await
+        .expect("echo reply never arrived");
+        assert_eq!(echoed.text, text);
+
+        let edited = Text::from_markup("~gone~ `code`");
+        mock.edit(&echo, &sent.message_id, &edited).await.unwrap();
+        let history = mock.history(&echo).await.unwrap();
+        let stored = history
+            .iter()
+            .find(|message| message.message_id == sent.message_id)
+            .expect("sent message stays in history");
+        assert_eq!(stored.text, edited);
+    }
+
+    #[tokio::test]
     async fn incoming_messages_are_persisted_to_history() {
         let mock = MockMessenger::new("Telegram");
         let incoming = mock.incoming_chat.clone();

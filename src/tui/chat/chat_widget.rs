@@ -570,7 +570,7 @@ fn message_lines(
     let mut body_lines = body_lines.into_iter();
     if let Some(mut first) = body_lines.next() {
         let prefix_chars = head.chars().count() + 2;
-        
+
         for link in &mut first.links {
             link.start += prefix_chars;
             link.end += prefix_chars;

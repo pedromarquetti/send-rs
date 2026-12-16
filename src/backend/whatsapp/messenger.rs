@@ -10,8 +10,8 @@ use super::ids::fold_lid_key;
 use super::media::{ref_media_type, wa_media_ref};
 use super::state::{SharedState, WhatsAppState};
 use super::sync::{
-    CdnFields, find_peer_chat, merge_lid_duplicates, outbound_media_message, presence_keys,
-    presence_label,
+    CdnFields, find_peer_chat, merge_lid_duplicates, outbound_media_message, outbound_text_message,
+    presence_keys, presence_label,
 };
 use super::transport::WebSocketTransportFactory;
 use std::collections::HashSet;
@@ -27,7 +27,7 @@ use tracing::{debug, error, info, warn};
 use whatsapp_rust::Client;
 use whatsapp_rust::UploadOptions;
 use whatsapp_rust::download::{DownloadLimits, DownloadParams};
-use whatsapp_rust::prelude::{Bot, EventDelivery, Jid, MessageBuilderExt, SqliteStore, wa};
+use whatsapp_rust::prelude::{Bot, EventDelivery, Jid, SqliteStore};
 use whatsapp_rust::wacore::download::MediaType;
 use whatsapp_rust::wacore::store::DevicePropsOverride;
 use whatsapp_rust::wacore_binary::JidExt;
@@ -680,11 +680,7 @@ impl Messenger for WhatsAppMessenger {
         let (text_content, message, media, media_ref) = match msg {
             OutboundMessage::Text { text } => {
                 let content = text.clone();
-                let wire_text = text.plain().to_string();
-                let wa_msg = match reply_ctx {
-                    Some(context) => wa::Message::text_with_context(wire_text, context),
-                    None => wa::Message::text(wire_text),
-                };
+                let wa_msg = outbound_text_message(text, reply_ctx);
                 (content, wa_msg, None, None)
             }
             OutboundMessage::Media {
@@ -724,7 +720,7 @@ impl Messenger for WhatsAppMessenger {
                         streaming_sidecar: upload.streaming_sidecar,
                     },
                     file_name,
-                    caption.as_ref().map(Text::plain),
+                    caption.as_ref(),
                     reply_ctx,
                 )?;
                 let media = Some(MessageMedia {
@@ -903,7 +899,7 @@ impl Messenger for WhatsAppMessenger {
             .edit_message_raw(
                 jid,
                 id.to_string(),
-                wa::Message::text(text.plain().to_string()),
+                outbound_text_message(text, None),
                 whatsapp_rust::EditOptions::default(),
             )
             .await

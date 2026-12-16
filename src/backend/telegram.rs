@@ -222,6 +222,99 @@ fn telegram_text_with_entities(text: &str, entities: Option<&[tl::enums::Message
     Text::from_spans_and_links(text, spans, links)
 }
 
+/// Convert provider-neutral styled [`Text`] into Telegram message entities.
+///
+/// Telegram entity offsets and lengths are UTF-16 code units, while [`Text`]
+/// spans index Unicode scalar values, so ranges are translated through a
+/// character-boundary table. Supported styles map one entity per flag; link
+/// targets become `TextUrl` entities.
+fn telegram_entities_from_text(text: &Text) -> Vec<tl::enums::MessageEntity> {
+    let plain = text.plain();
+    let mut char_to_utf16 = Vec::with_capacity(plain.chars().count() + 1);
+    let mut utf16_pos = 0usize;
+    char_to_utf16.push(0);
+    for ch in plain.chars() {
+        utf16_pos += ch.len_utf16();
+        char_to_utf16.push(utf16_pos);
+    }
+    let char_len = char_to_utf16.len() - 1;
+    let range = |start: usize, end: usize| -> Option<(i32, i32)> {
+        let start = start.min(char_len);
+        let end = end.min(char_len);
+        if start >= end {
+            return None;
+        }
+        let offset = i32::try_from(char_to_utf16[start]).ok()?;
+        let length = i32::try_from(char_to_utf16[end] - char_to_utf16[start]).ok()?;
+        (length > 0).then_some((offset, length))
+    };
+
+    let mut entities: Vec<tl::enums::MessageEntity> = Vec::new();
+    for span in text.spans() {
+        let Some((offset, length)) = range(span.start, span.end) else {
+            continue;
+        };
+        let style = span.style;
+        if style.bold {
+            entities.push(tl::types::MessageEntityBold { offset, length }.into());
+        }
+        if style.italic {
+            entities.push(tl::types::MessageEntityItalic { offset, length }.into());
+        }
+        if style.underline {
+            entities.push(tl::types::MessageEntityUnderline { offset, length }.into());
+        }
+        if style.strikethrough {
+            entities.push(tl::types::MessageEntityStrike { offset, length }.into());
+        }
+        if style.code_block {
+            entities.push(
+                tl::types::MessageEntityPre {
+                    offset,
+                    length,
+                    language: String::new(),
+                }
+                .into(),
+            );
+        } else if style.code {
+            entities.push(tl::types::MessageEntityCode { offset, length }.into());
+        }
+        if style.blockquote {
+            entities.push(
+                tl::types::MessageEntityBlockquote {
+                    collapsed: false,
+                    offset,
+                    length,
+                }
+                .into(),
+            );
+        }
+        if style.spoiler {
+            entities.push(tl::types::MessageEntitySpoiler { offset, length }.into());
+        }
+    }
+
+    for link in text.links() {
+        let Some((offset, length)) = range(link.start, link.end) else {
+            continue;
+        };
+        if link.url.trim().is_empty() {
+            continue;
+        }
+        entities.push(
+            tl::types::MessageEntityTextUrl {
+                offset,
+                length,
+                url: link.url.clone(),
+            }
+            .into(),
+        );
+    }
+
+    entities.sort_by_key(|entity| (entity.offset(), entity.length()));
+    entities
+}
+
 fn telegram_message_media(msg: &message::Message) -> Option<MessageMedia> {
     let kind = telegram_media_kind(msg)?;
     let caption = (!msg.text().trim().is_empty())
@@ -1386,7 +1479,9 @@ impl Messenger for TelegramMessenger {
 
         let input = match msg {
             OutboundMessage::Text { text } => {
-                let mut input = message::InputMessage::new().text(text.plain().to_string());
+                let mut input = message::InputMessage::new()
+                    .text(text.plain().to_string())
+                    .fmt_entities(telegram_entities_from_text(text));
                 if let Some(reply_id) = reply_id {
                     input = input.reply_to(Some(reply_id));
                 }
@@ -1404,12 +1499,18 @@ impl Messenger for TelegramMessenger {
                     .await
                     .map_err(|e| BackendError::Other(format!("Telegram: upload failed: {e}")))?;
 
-                let caption = caption
-                    .as_ref()
-                    .map(|caption| caption.plain().to_string())
-                    .unwrap_or_default();
+                let (caption, caption_entities) = match caption {
+                    Some(caption) => (
+                        caption.plain().to_string(),
+                        telegram_entities_from_text(caption),
+                    ),
+                    None => (String::new(), Vec::new()),
+                };
                 let mut input = match *kind {
-                    MediaKind::Image => message::InputMessage::new().text(caption).photo(uploaded),
+                    MediaKind::Image => message::InputMessage::new()
+                        .text(caption)
+                        .fmt_entities(caption_entities)
+                        .photo(uploaded),
                     MediaKind::Audio { .. }
                     | MediaKind::Video
                     | MediaKind::Gif
@@ -1419,6 +1520,7 @@ impl Messenger for TelegramMessenger {
                     | MediaKind::AnimatedSticker => {
                         let mut input = message::InputMessage::new()
                             .text(caption)
+                            .fmt_entities(caption_entities)
                             .document(uploaded);
 
                         if let Some(attribute) = telegram_media_attribute(kind.clone()) {
@@ -1482,7 +1584,9 @@ impl Messenger for TelegramMessenger {
 
         let peer_ref = self.resolve_chat_peer(bare_id).await?;
 
-        let input = message::InputMessage::new().text(text.plain().to_string());
+        let input = message::InputMessage::new()
+            .text(text.plain().to_string())
+            .fmt_entities(telegram_entities_from_text(text));
         let client = self.current_client().await;
 
         client.edit_message(peer_ref, msg_id, input).await?;
@@ -1704,6 +1808,125 @@ mod tests {
 
     fn entity_list(text: &str, entities: Option<&[tl::enums::MessageEntity]>) -> Text {
         telegram_text_with_entities(text, entities)
+    }
+
+    #[test]
+    fn telegram_entities_from_text_maps_styles_and_utf16_offsets() {
+        let plain = "😀 bold code\nblock quote";
+        let all = TextStyle {
+            bold: true,
+            italic: true,
+            underline: true,
+            strikethrough: true,
+            spoiler: true,
+            ..TextStyle::default()
+        };
+        let text = Text::from_spans(
+            plain,
+            [
+                TextSpan {
+                    start: 2,
+                    end: 6,
+                    style: all,
+                },
+                TextSpan {
+                    start: 7,
+                    end: 11,
+                    style: TextStyle {
+                        code: true,
+                        ..TextStyle::default()
+                    },
+                },
+                TextSpan {
+                    start: 12,
+                    end: 17,
+                    style: TextStyle {
+                        code_block: true,
+                        ..TextStyle::default()
+                    },
+                },
+                TextSpan {
+                    start: 18,
+                    end: 23,
+                    style: TextStyle {
+                        blockquote: true,
+                        ..TextStyle::default()
+                    },
+                },
+            ],
+        );
+        let entities = telegram_entities_from_text(&text);
+        let has = |offset: i32, length: i32, pred: fn(&tl::enums::MessageEntity) -> bool| {
+            entities.iter().any(|entity| {
+                entity.offset() == offset && entity.length() == length && pred(entity)
+            })
+        };
+
+        assert!(has(3, 4, |entity| matches!(
+            entity,
+            tl::enums::MessageEntity::Bold(_)
+        )));
+        assert!(has(3, 4, |entity| matches!(
+            entity,
+            tl::enums::MessageEntity::Italic(_)
+        )));
+        assert!(has(3, 4, |entity| matches!(
+            entity,
+            tl::enums::MessageEntity::Underline(_)
+        )));
+        assert!(has(3, 4, |entity| matches!(
+            entity,
+            tl::enums::MessageEntity::Strike(_)
+        )));
+        assert!(has(3, 4, |entity| matches!(
+            entity,
+            tl::enums::MessageEntity::Spoiler(_)
+        )));
+        assert!(has(8, 4, |entity| matches!(
+            entity,
+            tl::enums::MessageEntity::Code(_)
+        )));
+        assert!(has(13, 5, |entity| match entity {
+            tl::enums::MessageEntity::Pre(pre) => pre.language.is_empty(),
+            _ => false,
+        }));
+        assert!(has(19, 5, |entity| matches!(
+            entity,
+            tl::enums::MessageEntity::Blockquote(_)
+        )));
+        assert_eq!(entities.len(), 8);
+    }
+
+    #[test]
+    fn telegram_entities_from_text_preserves_link_targets() {
+        let text = Text::from_spans_and_links(
+            "😀 click here",
+            [],
+            [TextLink {
+                start: 2,
+                end: 7,
+                url: "https://example.com/full".into(),
+            }],
+        );
+        let entities = telegram_entities_from_text(&text);
+        assert_eq!(entities.len(), 1);
+        match &entities[0] {
+            tl::enums::MessageEntity::TextUrl(entity) => {
+                assert_eq!(entity.offset, 3);
+                assert_eq!(entity.length, 5);
+                assert_eq!(entity.url, "https://example.com/full");
+            }
+            other => panic!("expected TextUrl entity, got {other:?}"),
+        }
+
+        let detected = Text::new("see https://example.com/x");
+        let entities = telegram_entities_from_text(&detected);
+        assert!(entities.iter().any(|entity| match entity {
+            tl::enums::MessageEntity::TextUrl(entity) => {
+                entity.url == "https://example.com/x"
+            }
+            _ => false,
+        }));
     }
 
     #[test]

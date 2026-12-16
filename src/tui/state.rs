@@ -995,7 +995,7 @@ impl AppState {
     }
 
     pub async fn send_message(&mut self) {
-        let text = Text::from(self.write.lines().join("\n"));
+        let text = Text::from_markup(&self.write.lines().join("\n"));
         if text.trim().is_empty() {
             return;
         }
@@ -1404,7 +1404,7 @@ impl AppState {
         }
 
         self.write.clear();
-        self.write.insert_str(msg.text.plain());
+        self.write.insert_str(msg.text.to_markup());
         self.chat_state.pending_edit = Some(msg);
         self.chat_state.pending_reply = None;
         self.focus = Focus::Write;
@@ -2391,6 +2391,7 @@ mod tests {
     use crate::backend::mock::MockMessenger;
     use crate::backend::{
         MediaKind, Message, MessageAction, MessageId, MessageMedia, Messenger, ReplyContext,
+        TextSpan, TextStyle,
     };
     use crate::config::KeymapConfig;
     use crate::tui::image::{ImageWidgetState, VideoWidgetState};
@@ -5240,6 +5241,191 @@ mod tests {
             PopupKind::Error(msg) => assert!(msg.contains("unavailable reply target")),
             other => panic!("expected Error popup, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn send_message_parses_canonical_markup_into_styled_text() {
+        let chat = Chat {
+            id: ChatId::Telegram(1),
+            contact_name: "Test".into(),
+            ..Default::default()
+        };
+        let stub = StubMessenger::new().with_chats(vec![chat]);
+        let mut config = Config::default();
+        config.providers.telegram.enabled = true;
+        let keymap = config.keys.parse().unwrap();
+        let mut state = AppState::new(
+            config,
+            keymap,
+            vec![MessengerKind::Stub(Provider::Telegram, Box::new(stub))],
+            false,
+        )
+        .await;
+        fetch_and_apply(&mut state).await;
+        state.chat_state.chat_list_state.select(Some(0));
+        select_chat(&mut state, 0).await;
+        state.write.insert_str("*bold* _italic_ ~gone~ `code`");
+
+        state.send_message().await;
+
+        let sent = state
+            .chat_state
+            .open_chat
+            .as_ref()
+            .and_then(|open| open.history.last())
+            .expect("send adds the confirmed message to the open chat");
+        assert_eq!(sent.text.plain(), "bold italic gone code");
+        assert_eq!(
+            sent.text.spans(),
+            &[
+                TextSpan {
+                    start: 0,
+                    end: 4,
+                    style: TextStyle {
+                        bold: true,
+                        ..TextStyle::default()
+                    },
+                },
+                TextSpan {
+                    start: 5,
+                    end: 11,
+                    style: TextStyle {
+                        italic: true,
+                        ..TextStyle::default()
+                    },
+                },
+                TextSpan {
+                    start: 12,
+                    end: 16,
+                    style: TextStyle {
+                        strikethrough: true,
+                        ..TextStyle::default()
+                    },
+                },
+                TextSpan {
+                    start: 17,
+                    end: 21,
+                    style: TextStyle {
+                        code: true,
+                        ..TextStyle::default()
+                    },
+                },
+            ]
+        );
+        assert_eq!(state.write.lines().join("\n"), "");
+    }
+
+    #[tokio::test]
+    async fn edit_message_preloads_markup_and_sends_styled_edit() {
+        let mut state = app_state().await;
+        state.chat_state.chat_list_state.select(Some(0));
+        select_chat(&mut state, 0).await;
+
+        let chat_id = state.chat_state.open_chat.as_ref().unwrap().chat.id.clone();
+        let id = MessageId::from("edit-1");
+        let original = Message {
+            message_id: id.clone(),
+            chat_id,
+            sender: "You".into(),
+            author_id: None,
+            text: Text::from_markup("*old* _style_"),
+            timestamp: 1,
+            from_me: true,
+            msg_actions: vec![MessageAction::Edit],
+            media: None,
+            reply_to_id: None,
+            reply_ctx: None,
+            pending: false,
+            failed: false,
+        };
+        state.chat_state.open_chat.as_mut().unwrap().history = vec![original];
+
+        assert!(state.edit_message(&id));
+        assert_eq!(state.write.lines().join("\n"), "*old* _style_");
+        assert!(state.chat_state.pending_edit.is_some());
+
+        state.write.clear();
+        state.write.insert_str("_new_ *bold*");
+        state.send_message().await;
+
+        let updated = state
+            .chat_state
+            .find_message(&id)
+            .expect("edited message stays in the open chat");
+        assert_eq!(updated.text.plain(), "new bold");
+        assert_eq!(
+            updated.text.spans(),
+            &[
+                TextSpan {
+                    start: 0,
+                    end: 3,
+                    style: TextStyle {
+                        italic: true,
+                        ..TextStyle::default()
+                    },
+                },
+                TextSpan {
+                    start: 4,
+                    end: 8,
+                    style: TextStyle {
+                        bold: true,
+                        ..TextStyle::default()
+                    },
+                },
+            ]
+        );
+        assert!(state.chat_state.pending_edit.is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_send_retry_preserves_styled_text() {
+        let chat = Chat {
+            id: ChatId::Telegram(1),
+            contact_name: "Test".into(),
+            ..Default::default()
+        };
+        let stub = StubMessenger::new()
+            .with_chats(vec![chat])
+            .with_send_error(BackendError::Other("rate limited".into()));
+        let mut config = Config::default();
+        config.providers.telegram.enabled = true;
+        let keymap = config.keys.parse().unwrap();
+        let mut state = AppState::new(
+            config,
+            keymap,
+            vec![MessengerKind::Stub(Provider::Telegram, Box::new(stub))],
+            false,
+        )
+        .await;
+        fetch_and_apply(&mut state).await;
+        state.chat_state.chat_list_state.select(Some(0));
+        select_chat(&mut state, 0).await;
+        state.write.insert_str("*bold* _italic_");
+
+        state.send_message().await;
+
+        let draft = state
+            .retry_draft
+            .as_ref()
+            .expect("failed send keeps its draft");
+        match &draft.msg {
+            OutboundMessage::Text { text } => {
+                assert_eq!(text.plain(), "bold italic");
+                assert_eq!(text.spans().len(), 2);
+            }
+            other => panic!("expected a text retry draft, got {other:?}"),
+        }
+
+        state.retry_message().await;
+        assert!(state.retry_draft.is_none());
+        let sent = state
+            .chat_state
+            .open_chat
+            .as_ref()
+            .and_then(|open| open.history.last())
+            .expect("retried send adds the confirmed message");
+        assert_eq!(sent.text.plain(), "bold italic");
+        assert_eq!(sent.text.spans().len(), 2);
     }
 
     #[tokio::test]

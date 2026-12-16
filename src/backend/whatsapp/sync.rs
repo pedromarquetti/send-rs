@@ -1,4 +1,4 @@
-use crate::backend::{BackendError, BackendEvent, Chat, ChatId, MediaKind, Message};
+use crate::backend::{BackendError, BackendEvent, Chat, ChatId, MediaKind, Message, Text};
 use crate::helpers::{now, relative};
 
 use super::convert::{
@@ -14,7 +14,7 @@ use std::sync::Arc;
 use tokio::sync::broadcast::Sender;
 use tracing::{debug, error, info, warn};
 use whatsapp_rust::Client;
-use whatsapp_rust::prelude::{Jid, MessageField, MessageInfo, Server, wa};
+use whatsapp_rust::prelude::{Jid, MessageBuilderExt, MessageField, MessageInfo, Server, wa};
 use whatsapp_rust::waproto::whatsapp::HistorySync;
 use whatsapp_rust::waproto::whatsapp::Message as WaMessage;
 
@@ -815,11 +815,22 @@ fn build<T: Default>(f: impl FnOnce(&mut T)) -> T {
     value
 }
 
+/// Build the outbound text `wa::Message`, serializing the provider-neutral
+/// styled [`Text`] into WhatsApp's inline markup and attaching any reply
+/// context. Deterministic, so it is testable offline.
+pub(super) fn outbound_text_message(text: &Text, reply_ctx: Option<wa::ContextInfo>) -> WaMessage {
+    let wire_text = text.to_markup();
+    match reply_ctx {
+        Some(context) => wa::Message::text_with_context(wire_text, context),
+        None => wa::Message::text(wire_text),
+    }
+}
+
 pub(super) fn outbound_media_message(
     kind: MediaKind,
     cdn: CdnFields,
     file_name: &str,
-    caption: Option<&str>,
+    caption: Option<&Text>,
     reply_ctx: Option<wa::ContextInfo>,
 ) -> Result<WaMessage, BackendError> {
     let CdnFields {
@@ -833,7 +844,7 @@ pub(super) fn outbound_media_message(
         streaming_sidecar,
     } = cdn;
 
-    let caption = caption.map(str::to_string);
+    let caption = caption.map(Text::to_markup);
     let context_info = reply_ctx;
     let gif_playback = matches!(&kind, MediaKind::Gif).then_some(true);
     let is_animated = matches!(&kind, MediaKind::AnimatedSticker).then_some(true);

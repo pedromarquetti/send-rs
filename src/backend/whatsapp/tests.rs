@@ -5,7 +5,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{RwLock, broadcast};
-use whatsapp_rust::prelude::{Event, Jid, MessageBuilderExt, MessageInfo, wa};
+use whatsapp_rust::prelude::{Event, Jid, MessageBuilderExt, MessageExt, MessageInfo, wa};
 use whatsapp_rust::transport::DisconnectReason;
 use whatsapp_rust::types::events::{
     ArchiveUpdate, BatchOrigin, ClearChatUpdate, ConnectFailureReason, Connected,
@@ -24,12 +24,12 @@ use super::media::{MediaRef, handle_wa_media, ref_media_type, wa_media_ref};
 use super::messenger::WhatsAppMessenger;
 use super::state::{SharedState, WhatsAppState};
 use super::sync::{
-    CdnFields, handle_history_sync, outbound_media_message, presence_label,
+    CdnFields, handle_history_sync, outbound_media_message, outbound_text_message, presence_label,
     should_skip_conversation,
 };
 use crate::backend::{
     BackendError, BackendEvent, Chat, ChatId, MediaKind, Message, MessageAction, MessageId,
-    MessageMedia, Messenger, TextSpan, TextStyle,
+    MessageMedia, Messenger, Text, TextSpan, TextStyle,
 };
 use std::time::Duration;
 use whatsapp_rust::PresenceStatus;
@@ -1632,6 +1632,29 @@ fn styled_whatsapp_message_round_trips_through_cache_json() {
 }
 
 #[test]
+fn local_edit_persists_styled_text_through_cache_json() {
+    let chat = ChatId::WhatsApp("15551234567@s.whatsapp.net".to_string());
+    let mut st = WhatsAppState::default();
+    st.history.insert(
+        chat.clone(),
+        vec![build_msg("orig-1", "before", &chat, true)],
+    );
+
+    let edited = Text::from_markup("*after* _edit_");
+    let updated = st
+        .edit_message_text(&chat, &MessageId("orig-1".into()), &edited)
+        .expect("found");
+    assert_eq!(updated.text, edited);
+
+    let encoded = serde_json::to_string(&st).unwrap();
+    let restored: WhatsAppState = serde_json::from_str(&encoded).unwrap();
+    let restored_text = &restored.history[&chat][0].text;
+    assert_eq!(restored_text, &edited);
+    assert_eq!(restored_text.plain(), "after edit");
+    assert_eq!(restored_text.spans().len(), 2);
+}
+
+#[test]
 fn whatsapp_state_load_falls_back_on_tui_chats_schema() {
     // `chats.json` historically held a bare Vec<Chat> (the TUI's
     // persistence schema), which is incompatible with WhatsAppState.
@@ -2340,7 +2363,7 @@ fn outbound_image_message_maps_cdn_fields_and_context() {
         MediaKind::Image,
         sample_cdn(),
         "pic.jpg",
-        Some("caption"),
+        Some(&Text::from("caption")),
         Some(build(|value: &mut wa::ContextInfo| {
             value.stanza_id = Some("stanza-1".into());
         })),
@@ -2359,6 +2382,60 @@ fn outbound_image_message_maps_cdn_fields_and_context() {
     assert_eq!(
         im.context_info.as_option().unwrap().stanza_id.as_deref(),
         Some("stanza-1")
+    );
+}
+
+#[test]
+fn outbound_text_message_serializes_markup_and_reply_context() {
+    let text = Text::from_markup("*bold* _italic_ ~strike~ `code`");
+    let plain = outbound_text_message(&text, None);
+    assert_eq!(
+        plain.get_base_message().text_content(),
+        Some("*bold* _italic_ ~strike~ `code`")
+    );
+
+    let ctx = build(|value: &mut wa::ContextInfo| {
+        value.stanza_id = Some("stanza-1".into());
+    });
+    let with_context = outbound_text_message(&text, Some(ctx));
+    let base = with_context.get_base_message();
+    assert_eq!(base.text_content(), Some("*bold* _italic_ ~strike~ `code`"));
+    assert_eq!(
+        base.extended_text_message
+            .as_option()
+            .and_then(|message| message.context_info.as_option())
+            .and_then(|context| context.stanza_id.as_deref()),
+        Some("stanza-1")
+    );
+}
+
+#[test]
+fn outbound_media_caption_serializes_whatsapp_markup() {
+    let caption = Text::from_markup("*bright* _caption_ ~gone~ `code`");
+    let msg = outbound_media_message(
+        MediaKind::Image,
+        sample_cdn(),
+        "pic.jpg",
+        Some(&caption),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        msg.image_message.as_option().unwrap().caption.as_deref(),
+        Some("*bright* _caption_ ~gone~ `code`")
+    );
+
+    let video = outbound_media_message(
+        MediaKind::Video,
+        sample_cdn(),
+        "clip.mp4",
+        Some(&caption),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        video.video_message.as_option().unwrap().caption.as_deref(),
+        Some("*bright* _caption_ ~gone~ `code`")
     );
 }
 
@@ -2393,9 +2470,14 @@ fn outbound_image_mime_follows_the_file_extension() {
 
 #[test]
 fn outbound_video_and_audio_carry_streaming_sidecar() {
-    let video =
-        outbound_media_message(MediaKind::Video, sample_cdn(), "clip.mp4", Some("hi"), None)
-            .unwrap();
+    let video = outbound_media_message(
+        MediaKind::Video,
+        sample_cdn(),
+        "clip.mp4",
+        Some(&Text::from("hi")),
+        None,
+    )
+    .unwrap();
     let vm = video.video_message.as_option().unwrap();
     assert_eq!(vm.streaming_sidecar.as_deref(), Some(&[9, 9, 9][..]));
     assert_eq!(vm.caption.as_deref(), Some("hi"));
