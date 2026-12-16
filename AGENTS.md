@@ -26,13 +26,12 @@ types.
 - `Cargo.toml` `[package] version` must match the release tag `vX.Y.Z`; after a
   version bump run `cargo check` so the root `send-rs` entry in `Cargo.lock`
   follows. `.githooks/pre-push` rejects a tag that disagrees with `Cargo.toml`.
-- Pushing a `v*.*.*` tag runs `.github/workflows/release.yml`: CI (including
-  the package dry-run), multi-OS release builds, `publish-crate` to crates.io
-  via OIDC using the GitHub environment `release`, then the GitHub release.
-  The publish steps are guarded at step level and skip when the version already
+- Pushing a `v*.*.*` tag runs `.github/workflows/release.yml`: CI (including the
+  package dry-run), multi-OS release builds, `publish-crate` to crates.io via
+  OIDC using the GitHub environment `release`, then the GitHub release. The
+  publish steps are guarded at step level and skip when the version already
   exists; keep `release.yml` and the `release` environment name aligned with
-  crates.io Trusted Publishing, and do not add a token secret for the OIDC
-  path.
+  crates.io Trusted Publishing, and do not add a token secret for the OIDC path.
 - crates.io builds the source locally on install. Keep the documented build
   prerequisites accurate when dependencies change: Linux
   `libasound2-dev`/`libsqlite3-dev`/`pkg-config`, macOS system SQLite/pkg-config
@@ -57,6 +56,11 @@ types.
 - `src/backend/mod.rs` — `Messenger` trait,
   `Chat`/`Message`/`BackendEvent`/`BackendError`, `MessageId`/`ChatId` (provider
   routing), the `MessengerKind` delegation enum/macro.
+- `src/backend/text.rs` — provider-neutral styled `Text` (`TextStyle`,
+  `TextSpan`, `TextLink`) and its serde (including legacy plain-string cache
+  compatibility).
+- `src/backend/markup.rs` — canonical markup parser/serializer shared by
+  WhatsApp's wire format and the TUI compose/edit box.
 - `src/backend/telegram.rs` — grammers implementation (reference backend).
 - `src/backend/whatsapp/` — whatsapp-rust implementation: `messenger.rs`
   (lifecycle + `Messenger` impl), `events.rs`, `state.rs`, `ids.rs`,
@@ -64,10 +68,10 @@ types.
 - `src/backend/mock.rs` — `MockMessenger` used by startup mode and tests.
 - `src/config.rs` — keymap parsing, provider config, save/load.
 - `src/main.rs` — logging, config load, provider construction.
-- `src/notify.rs` — `Notice` (what a new message is reduced to: chat name,
-  body, provider), the suppression rules (redelivery dedup, per-messenger
-  cooldown) and the two sinks they dispatch to: cue bytes for the player, and
-  `OsNotifier` for the desktop.
+- `src/notify.rs` — `Notice` (what a new message is reduced to: chat name, body,
+  provider), the suppression rules (redelivery dedup, per-messenger cooldown)
+  and the two sinks they dispatch to: cue bytes for the player, and `OsNotifier`
+  for the desktop.
 - `src/tui/mod.rs` — event loop, key dispatch, rendering.
 - `src/tui/state.rs` — `AppState`: focus, selection, drafts, login flow, backend
   events.
@@ -94,16 +98,22 @@ types.
 - Event flow: provider → `BackendEvent` → `AppState::handle_backend_event` →
   `ChatState`. Push updates are authoritative where available; polling
   (`chat_poll_interval_secs`, `chat_list_sync_secs`) is the fallback.
+- Formatted text stays provider-neutral: `Message.text`, media captions, reply
+  previews, outbound payloads, and cached state carry `Text`. Each provider
+  converts its native formatting at the boundary (Telegram message entities with
+  UTF-16 offsets; WhatsApp inline markup through `src/backend/markup.rs`), and
+  flat consumers (notifications, clipboard, search, titles) use plain text.
+  Never add provider-specific formatting types to shared structs.
 - Notifications hang off `BackendEvent::MessageReceived` **only**. `to_notice`
   rejects visible messages, your own messages and the `Myself` conversation. A
   new provider therefore gets notifications by emitting that one event — it must
   not add notification code, and must not notify from a poll or history load.
-- A message counts as *visible* (hence never announced) only when its chat is
+- A message counts as _visible_ (hence never announced) only when its chat is
   open **and** the terminal window has focus — `AppState::focused`, fed by
   crossterm `FocusGained`/`FocusLost` via `UiEvent::WindowFocused`. The unread
-  badge keys on `is_open` alone; that divergence is deliberate (an unfocused open
-  chat is announced but not badged, since the message is already in the open
-  chat's history). Don't "fix" either gate to match the other.
+  badge keys on `is_open` alone; that divergence is deliberate (an unfocused
+  open chat is announced but not badged, since the message is already in the
+  open chat's history). Don't "fix" either gate to match the other.
 
 ## Backend integration docs — read before editing providers
 
@@ -141,9 +151,9 @@ types.
 - Protocol ground truth: <https://github.com/oxidezap/whatspec> (structured
   WhatsApp Web IR).
 
-Both deps are version-pinned (`grammers-client 0.10`, `whatsapp-rust 0.8.0`).
-Do not suggest APIs from older/newer versions without checking the pinned
-source above.
+Both deps are version-pinned (`grammers-client 0.10`, `whatsapp-rust 0.8.0`). Do
+not suggest APIs from older/newer versions without checking the pinned source
+above.
 
 ## Conventions
 

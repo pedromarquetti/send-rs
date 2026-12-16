@@ -1,6 +1,7 @@
 # Welcome to Sender!
 
 <!--toc:start-->
+
 - [Welcome to Sender!](#welcome-to-sender)
   - [System requirements](#system-requirements)
     - [Requirements for **audio recording**](#requirements-for-audio-recording)
@@ -26,6 +27,7 @@
       - [Session and cache files](#session-and-cache-files)
       - [Manual cold-start smoke test](#manual-cold-start-smoke-test)
   - [Controls / Key Bindings](#controls-key-bindings)
+    - [Text formatting](#text-formatting)
   - [Limitations](#limitations)
     - [Sending pasted media](#sending-pasted-media)
     - [Video playback](#video-playback)
@@ -36,6 +38,7 @@
   - [Demo](#demo)
   - [Known bugs/TODO list](#known-bugstodo-list)
   - [Inspirations](#inspirations)
+
 <!--toc:end-->
 
 Sender is an TUI app for interacting with Whatsapp AND telegram (maybe more in
@@ -137,8 +140,10 @@ platform to download the executable.
       all.
 - [x] Configurable
 - [x] Draft / Myself conversation - using wp/tg integrated self chat
-- [ ] **Formatted text** - Check Backend compatibility + implement TUI text
-      message formatting
+- [x] **Formatted text** - Telegram entities and WhatsApp inline markup are
+      rendered in the chat view, popups, replies, and media captions, and
+      preserved across sends, edits, retries, and cache round-trips
+- [x] **Voice Call** - Implement Voice call for whatsapp
 - [x] Help menu Popup to show keymaps
 - [x] crates.io build - Make the binary available in `cargo install`
 - [ ] View contact/group info
@@ -391,6 +396,19 @@ dormant (no connection, no QR). To exercise the offline-recovery path:
 | `>`         | Pop Up           | Seek forward                                                                                                                                                                     |
 
 > All keys except `PgUp/PgDn` are configurable in the config file.
+
+### Text formatting
+
+Telegram formatting is converted from its message entities, and WhatsApp
+messages and captions are parsed from WhatsApp's inline markup, into a shared
+provider-neutral styled text value (read `./src/backend/text.rs`).
+
+The Write box uses the same compact markup for both providers: `*bold*`,
+`_italic_`, `~strikethrough~`, `` `code` ``, `` ```code block``` ``, and `>`
+blockquote lines. Telegram sends that formatting as message entities, while
+WhatsApp serializes it back to inline markup. Italic, underline, strikethrough,
+and hyperlinks depend on the terminal's font and escape-sequence support;
+formatting still works as plain text when a terminal cannot display it.
 
 ## Limitations
 
