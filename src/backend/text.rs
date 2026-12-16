@@ -67,11 +67,23 @@ pub struct TextSpan {
     pub style: TextStyle,
 }
 
-/// Text with optional provider-neutral formatting.
+/// A clickable link target covering characters `[start, end)` of a [`Text`].
+///
+/// The range is the visible label (which may be truncated when rendered); the
+/// `url` is the full target that should open when the label is activated.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+pub struct TextLink {
+    pub start: usize,
+    pub end: usize,
+    pub url: String,
+}
+
+/// Text with optional provider-neutral formatting and link targets.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct Text {
     plain: String,
     spans: Vec<TextSpan>,
+    links: Vec<TextLink>,
 }
 
 #[derive(Deserialize)]
@@ -86,6 +98,8 @@ struct StyledTextRepr {
     text: String,
     #[serde(default)]
     spans: Vec<SpanRepr>,
+    #[serde(default)]
+    links: Vec<LinkRepr>,
 }
 
 #[derive(Deserialize)]
@@ -96,13 +110,18 @@ struct SpanRepr {
     style: TextStyle,
 }
 
+#[derive(Deserialize)]
+struct LinkRepr {
+    start: i64,
+    end: i64,
+    #[serde(default)]
+    url: String,
+}
+
 impl Text {
     /// Construct plain, unstyled text.
     pub fn new(text: impl Into<String>) -> Self {
-        Self {
-            plain: text.into(),
-            spans: Vec::new(),
-        }
+        Self::from_spans_and_links(text, [], [])
     }
 
     /// Construct text from possibly overlapping or out-of-range runs.
@@ -112,6 +131,19 @@ impl Text {
     /// runs are split at every boundary and their styles OR-ed together;
     /// adjacent runs with the same style are merged.
     pub fn from_spans(text: impl Into<String>, spans: impl IntoIterator<Item = TextSpan>) -> Self {
+        Self::from_spans_and_links(text, spans, [])
+    }
+
+    /// Construct text from style runs and explicit link targets.
+    ///
+    /// Explicit links are clamped like spans and take priority over URLs
+    /// detected in the plain text. Overlapping explicit links are dropped in
+    /// favor of the earlier one. Links adjacent with the same target are merged.
+    pub fn from_spans_and_links(
+        text: impl Into<String>,
+        spans: impl IntoIterator<Item = TextSpan>,
+        links: impl IntoIterator<Item = TextLink>,
+    ) -> Self {
         let plain = text.into();
         let char_len = plain.chars().count();
         let clipped: Vec<TextSpan> = spans
@@ -129,48 +161,52 @@ impl Text {
             })
             .collect();
 
-        if clipped.is_empty() {
-            return Self {
-                plain,
-                spans: Vec::new(),
-            };
-        }
-
-        let mut boundaries = Vec::with_capacity(clipped.len() * 2);
-        for span in &clipped {
-            boundaries.push(span.start);
-            boundaries.push(span.end);
-        }
-        boundaries.sort_unstable();
-        boundaries.dedup();
-
-        let mut spans: Vec<TextSpan> = Vec::new();
-        for bounds in boundaries.windows(2) {
-            let start = bounds[0];
-            let end = bounds[1];
-            if start == end {
-                continue;
-            }
-            let mut style = TextStyle::default();
+        let spans = if clipped.is_empty() {
+            Vec::new()
+        } else {
+            let mut boundaries = Vec::with_capacity(clipped.len() * 2);
             for span in &clipped {
-                if span.start < end && span.end > start {
-                    style = style | span.style;
-                }
+                boundaries.push(span.start);
+                boundaries.push(span.end);
             }
-            if style == TextStyle::default() {
-                continue;
-            }
-            if let Some(last) = spans.last_mut()
-                && last.end == start
-                && last.style == style
-            {
-                last.end = end;
-                continue;
-            }
-            spans.push(TextSpan { start, end, style });
-        }
+            boundaries.sort_unstable();
+            boundaries.dedup();
 
-        Self { plain, spans }
+            let mut spans: Vec<TextSpan> = Vec::new();
+            for bounds in boundaries.windows(2) {
+                let start = bounds[0];
+                let end = bounds[1];
+                if start == end {
+                    continue;
+                }
+                let mut style = TextStyle::default();
+                for span in &clipped {
+                    if span.start < end && span.end > start {
+                        style = style | span.style;
+                    }
+                }
+                if style == TextStyle::default() {
+                    continue;
+                }
+                if let Some(last) = spans.last_mut()
+                    && last.end == start
+                    && last.style == style
+                {
+                    last.end = end;
+                    continue;
+                }
+                spans.push(TextSpan { start, end, style });
+            }
+            spans
+        };
+
+        let links = normalize_links(char_len, links, &plain);
+
+        Self {
+            plain,
+            spans,
+            links,
+        }
     }
 
     /// The plain text without any formatting.
@@ -191,6 +227,146 @@ impl Text {
     pub fn spans(&self) -> &[TextSpan] {
         &self.spans
     }
+
+    /// The normalized, sorted, non-overlapping clickable link targets.
+    pub fn links(&self) -> &[TextLink] {
+        &self.links
+    }
+}
+
+fn ranges_overlap(a: &TextLink, b: &TextLink) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
+fn normalize_links(
+    char_len: usize,
+    explicit: impl IntoIterator<Item = TextLink>,
+    plain: &str,
+) -> Vec<TextLink> {
+    let mut links: Vec<TextLink> = Vec::new();
+    let mut push = |link: TextLink| {
+        let url = link.url.trim().to_string();
+        let end = link.end.min(char_len);
+        if url.is_empty() || link.start >= end {
+            return;
+        }
+        let link = TextLink {
+            start: link.start,
+            end,
+            url,
+        };
+        if links.iter().any(|existing| ranges_overlap(existing, &link)) {
+            return;
+        }
+        links.push(link);
+    };
+
+    for link in explicit {
+        push(link);
+    }
+    for link in detect_links(plain, char_len) {
+        push(link);
+    }
+
+    links.sort_by_key(|link| (link.start, link.end));
+    let mut merged: Vec<TextLink> = Vec::with_capacity(links.len());
+    for link in links {
+        if let Some(last) = merged.last_mut()
+            && last.end == link.start
+            && last.url == link.url
+        {
+            last.end = link.end;
+        } else {
+            merged.push(link);
+        }
+    }
+    merged
+}
+
+fn starts_with_ignore_ascii_case(chars: &[char], prefix: &str) -> bool {
+    let prefix: Vec<char> = prefix.chars().collect();
+    chars.len() >= prefix.len()
+        && chars
+            .iter()
+            .zip(prefix)
+            .all(|(actual, expected)| actual.eq_ignore_ascii_case(&expected))
+}
+
+fn detect_links(plain: &str, char_len: usize) -> Vec<TextLink> {
+    let chars: Vec<char> = plain.chars().collect();
+    let mut links = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let boundary = i == 0 || {
+            let prev = chars[i - 1];
+            !prev.is_alphanumeric() && prev != '_'
+        };
+        if !boundary {
+            i += 1;
+            continue;
+        }
+
+        let (prefix_len, target_prefix) = if starts_with_ignore_ascii_case(&chars[i..], "https://")
+        {
+            (8, "")
+        } else if starts_with_ignore_ascii_case(&chars[i..], "http://") {
+            (7, "")
+        } else if starts_with_ignore_ascii_case(&chars[i..], "www.") {
+            (4, "https://")
+        } else {
+            i += 1;
+            continue;
+        };
+
+        let content_start = i + prefix_len;
+        let mut end = content_start;
+        while end < chars.len() {
+            let ch = chars[end];
+            if ch.is_whitespace() || ch.is_control() || matches!(ch, '<' | '>' | '"' | '\'' | '`') {
+                break;
+            }
+            end += 1;
+        }
+
+        while end > content_start {
+            let last = chars[end - 1];
+            let trim = matches!(last, '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' | '…')
+                || (last == ')' && {
+                    let slice = &chars[i..end];
+                    slice.iter().filter(|&&c| c == '(').count()
+                        < slice.iter().filter(|&&c| c == ')').count()
+                })
+                || (last == ']' && {
+                    let slice = &chars[i..end];
+                    slice.iter().filter(|&&c| c == '[').count()
+                        < slice.iter().filter(|&&c| c == ']').count()
+                })
+                || (last == '}' && {
+                    let slice = &chars[i..end];
+                    slice.iter().filter(|&&c| c == '{').count()
+                        < slice.iter().filter(|&&c| c == '}').count()
+                });
+            if trim {
+                end -= 1;
+            } else {
+                break;
+            }
+        }
+
+        if end <= content_start {
+            i += 1;
+            continue;
+        }
+
+        let visible: String = chars[i..end].iter().collect();
+        links.push(TextLink {
+            start: i.min(char_len),
+            end: end.min(char_len),
+            url: format!("{target_prefix}{visible}"),
+        });
+        i = end.max(i + 1);
+    }
+    links
 }
 
 impl From<String> for Text {
@@ -245,13 +421,19 @@ impl PartialEq<String> for Text {
 
 impl Serialize for Text {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if self.spans.is_empty() {
+        if self.spans.is_empty() && self.links.is_empty() {
             return serializer.serialize_str(&self.plain);
         }
 
-        let mut map = serializer.serialize_map(Some(2))?;
+        let fields = 1 + usize::from(!self.spans.is_empty()) + usize::from(!self.links.is_empty());
+        let mut map = serializer.serialize_map(Some(fields))?;
         map.serialize_entry("text", &self.plain)?;
-        map.serialize_entry("spans", &self.spans)?;
+        if !self.spans.is_empty() {
+            map.serialize_entry("spans", &self.spans)?;
+        }
+        if !self.links.is_empty() {
+            map.serialize_entry("links", &self.links)?;
+        }
         map.end()
     }
 }
@@ -270,7 +452,16 @@ impl<'de> Deserialize<'de> for Text {
                         style: span.style,
                     })
                 });
-                Ok(Text::from_spans(styled.text, spans))
+                let links = styled.links.into_iter().filter_map(|link| {
+                    let start = usize::try_from(link.start).ok()?;
+                    let end = usize::try_from(link.end).ok()?;
+                    Some(TextLink {
+                        start,
+                        end,
+                        url: link.url,
+                    })
+                });
+                Ok(Text::from_spans_and_links(styled.text, spans, links))
             }
         }
     }
@@ -432,5 +623,170 @@ mod tests {
 
         assert_eq!(restored.plain(), "a😀b");
         assert_eq!(restored.spans(), &[span(2, 3, italic())]);
+    }
+
+    #[test]
+    fn url_detection_finds_plain_links_and_trims_trailing_punctuation() {
+        let text = Text::new(
+            "see https://example.com/path). and www.example.org, plus http://foo.test/a?b=1.",
+        );
+        let chars: Vec<char> = text.plain().chars().collect();
+        let visible: Vec<String> = text
+            .links()
+            .iter()
+            .map(|link| chars[link.start..link.end].iter().collect())
+            .collect();
+        assert_eq!(
+            visible,
+            vec![
+                "https://example.com/path",
+                "www.example.org",
+                "http://foo.test/a?b=1",
+            ]
+        );
+        assert_eq!(
+            text.links()
+                .iter()
+                .map(|link| link.url.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "https://example.com/path",
+                "https://www.example.org",
+                "http://foo.test/a?b=1",
+            ]
+        );
+
+        let balanced = Text::new("https://en.wikipedia.org/wiki/Foo_(bar)");
+        assert_eq!(balanced.links().len(), 1);
+        assert_eq!(
+            balanced.links()[0].url,
+            "https://en.wikipedia.org/wiki/Foo_(bar)"
+        );
+
+        let embedded = Text::new("xhttps://example.com and (https://example.org/a)");
+        assert_eq!(embedded.links().len(), 1);
+        let chars: Vec<char> = embedded.plain().chars().collect();
+        assert_eq!(embedded.links()[0].start, 26);
+        assert_eq!(
+            chars[embedded.links()[0].start..embedded.links()[0].end]
+                .iter()
+                .collect::<String>(),
+            "https://example.org/a"
+        );
+        assert_eq!(embedded.links()[0].url, "https://example.org/a");
+    }
+
+    #[test]
+    fn explicit_links_are_clamped_merged_and_win_over_detected_urls() {
+        let text = Text::from_spans_and_links(
+            "https://detected.example/path",
+            [],
+            [
+                TextLink {
+                    start: 0,
+                    end: 5,
+                    url: "  https://explicit.example/very/long/target  ".into(),
+                },
+                TextLink {
+                    start: 5,
+                    end: 8,
+                    url: "https://explicit.example/very/long/target".into(),
+                },
+                TextLink {
+                    start: 2,
+                    end: 4,
+                    url: "https://overlapping.example".into(),
+                },
+                TextLink {
+                    start: 0,
+                    end: 3,
+                    url: "   ".into(),
+                },
+            ],
+        );
+        assert_eq!(
+            text.links(),
+            &[TextLink {
+                start: 0,
+                end: 8,
+                url: "https://explicit.example/very/long/target".into(),
+            }]
+        );
+
+        let clamped = Text::from_spans_and_links(
+            "abc",
+            [],
+            [
+                TextLink {
+                    start: 1,
+                    end: 99,
+                    url: "https://example.com/end".into(),
+                },
+                TextLink {
+                    start: 3,
+                    end: 3,
+                    url: "https://example.com/empty".into(),
+                },
+            ],
+        );
+        assert_eq!(
+            clamped.links(),
+            &[TextLink {
+                start: 1,
+                end: 3,
+                url: "https://example.com/end".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn links_round_trip_and_invalid_deserialized_links_are_sanitized() {
+        let text = Text::from_spans_and_links(
+            "click here",
+            [],
+            [TextLink {
+                start: 0,
+                end: 5,
+                url: "https://example.com/full-target".into(),
+            }],
+        );
+        let value = serde_json::to_value(&text).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "text": "click here",
+                "links": [{
+                    "start": 0,
+                    "end": 5,
+                    "url": "https://example.com/full-target",
+                }],
+            })
+        );
+        let restored: Text = serde_json::from_value(value).unwrap();
+        assert_eq!(restored, text);
+
+        let restored: Text = serde_json::from_value(json!({
+            "text": "a😀bc",
+            "spans": [],
+            "links": [
+                {"start": -1, "end": 2, "url": "https://ignored.example"},
+                {"start": 1, "end": 4, "url": "https://example.com/target"},
+                {"start": 3, "end": 99, "url": "https://example.com/tail"},
+                {"start": 0, "end": 1, "url": ""}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            restored.links(),
+            &[TextLink {
+                start: 1,
+                end: 4,
+                url: "https://example.com/target".into(),
+            }]
+        );
+
+        let legacy: Text = serde_json::from_str(r#""see https://example.com/legacy""#).unwrap();
+        assert_eq!(legacy.links().len(), 1);
+        assert_eq!(legacy.links()[0].url, "https://example.com/legacy");
     }
 }

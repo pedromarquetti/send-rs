@@ -3,7 +3,7 @@ use crate::helpers::relative;
 
 use super::{
     BackendError, BackendEvent, Chat, ChatId, LoginStepState, MediaKind, Message, MessageAction,
-    MessageId, MessageMedia, Messenger, ReplyContext, Text, TextSpan, TextStyle,
+    MessageId, MessageMedia, Messenger, ReplyContext, Text, TextLink, TextSpan, TextStyle,
 };
 use anyhow::Result;
 use grammers_client::client::UpdatesConfiguration;
@@ -130,6 +130,7 @@ fn telegram_text_with_entities(text: &str, entities: Option<&[tl::enums::Message
     };
 
     let mut spans = Vec::new();
+    let mut links = Vec::new();
     for entity in entities {
         let length = i64::from(entity.length());
         if length <= 0 {
@@ -144,6 +145,7 @@ fn telegram_text_with_entities(text: &str, entities: Option<&[tl::enums::Message
             continue;
         }
 
+        let mut link_url = None;
         let style = match entity {
             tl::enums::MessageEntity::Bold(_) => TextStyle {
                 bold: true,
@@ -177,9 +179,18 @@ fn telegram_text_with_entities(text: &str, entities: Option<&[tl::enums::Message
                 spoiler: true,
                 ..TextStyle::default()
             },
-            tl::enums::MessageEntity::TextUrl(_)
-            | tl::enums::MessageEntity::Url(_)
-            | tl::enums::MessageEntity::Mention(_)
+            tl::enums::MessageEntity::TextUrl(entity) => {
+                link_url = Some(entity.url.clone());
+                TextStyle {
+                    link: true,
+                    ..TextStyle::default()
+                }
+            }
+            tl::enums::MessageEntity::Url(_) => TextStyle {
+                link: true,
+                ..TextStyle::default()
+            },
+            tl::enums::MessageEntity::Mention(_)
             | tl::enums::MessageEntity::MentionName(_)
             | tl::enums::MessageEntity::InputMessageEntityMentionName(_) => TextStyle {
                 link: true,
@@ -192,10 +203,23 @@ fn telegram_text_with_entities(text: &str, entities: Option<&[tl::enums::Message
         let end = char_boundary(end_u16, true);
         if start < end {
             spans.push(TextSpan { start, end, style });
+            let url = match entity {
+                tl::enums::MessageEntity::TextUrl(_) => link_url,
+                tl::enums::MessageEntity::Url(_) => Some(
+                    text.chars()
+                        .skip(start)
+                        .take(end - start)
+                        .collect::<String>(),
+                ),
+                _ => None,
+            };
+            if let Some(url) = url {
+                links.push(TextLink { start, end, url });
+            }
         }
     }
 
-    Text::from_spans(text, spans)
+    Text::from_spans_and_links(text, spans, links)
 }
 
 fn telegram_message_media(msg: &message::Message) -> Option<MessageMedia> {
@@ -264,12 +288,17 @@ fn normalize_telegram_message(
             Some(caption) => {
                 let prefix = format!("{}: ", media.kind.label());
                 let offset = prefix.chars().count();
-                Text::from_spans(
+                Text::from_spans_and_links(
                     format!("{prefix}{}", caption.plain()),
                     caption.spans().iter().map(|span| TextSpan {
                         start: span.start + offset,
                         end: span.end + offset,
                         style: span.style,
+                    }),
+                    caption.links().iter().map(|link| TextLink {
+                        start: link.start + offset,
+                        end: link.end + offset,
+                        url: link.url.clone(),
                     }),
                 )
             }
@@ -1905,6 +1934,52 @@ mod tests {
                     }
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn telegram_text_url_and_url_entities_preserve_link_targets() {
+        let entities = [tl::types::MessageEntityTextUrl {
+            offset: 0,
+            length: 10,
+            url: "https://example.com/full-target?x=1".into(),
+        }
+        .into()];
+        let text = entity_list("click here", Some(&entities));
+        assert_eq!(
+            text.links(),
+            &[TextLink {
+                start: 0,
+                end: 10,
+                url: "https://example.com/full-target?x=1".into(),
+            }]
+        );
+        assert_eq!(
+            text.spans(),
+            &[span(
+                0,
+                10,
+                TextStyle {
+                    link: true,
+                    ..TextStyle::default()
+                }
+            )]
+        );
+
+        let url = "https://example.com/path_(x)";
+        let entities = [tl::types::MessageEntityUrl {
+            offset: 0,
+            length: url.chars().count() as i32,
+        }
+        .into()];
+        let text = entity_list(url, Some(&entities));
+        assert_eq!(
+            text.links(),
+            &[TextLink {
+                start: 0,
+                end: url.chars().count(),
+                url: url.into(),
+            }]
         );
     }
 

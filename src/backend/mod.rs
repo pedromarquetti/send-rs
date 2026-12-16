@@ -5,7 +5,7 @@ pub mod telegram;
 pub mod text;
 pub mod whatsapp;
 
-pub use text::{Text, TextSpan, TextStyle};
+pub use text::{Text, TextLink, TextSpan, TextStyle};
 
 use std::{fmt::Display, str::FromStr, sync};
 

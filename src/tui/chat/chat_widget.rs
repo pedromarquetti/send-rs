@@ -7,7 +7,8 @@ use ratatui_textarea::TextArea;
 
 use crate::backend::{Message, TextStyle};
 use crate::helpers::{
-    StyledRun, apply_text_style, styled_lines, trim_styled, wrap_styled, wrap_text,
+    LinkedLine, StyledRun, apply_line_links, apply_text_style, line_links_from_runs, styled_lines,
+    trim_styled, wrap_styled, wrap_text,
 };
 use crate::tui::chat::ChatState;
 use crate::tui::loading::{LoadingArea, LoadingState, spinner_symbol};
@@ -227,19 +228,17 @@ impl StatefulWidget for ChatWidget<'_> {
 
             let mut item_heights: Vec<usize> = Vec::with_capacity(filtered.len());
             let mut total_lines = 0usize;
-            //BUG: messages are appearing with split lines:
-            // messages should appear like this
-            //
-            // not
-            // like
-            // this
+            let mut rendered_lines: Vec<Vec<LinkedLine>> = Vec::with_capacity(filtered.len());
+
             let items: Vec<ListItem> = filtered
                 .iter()
                 .map(|msg| {
                     let lines = message_lines(msg, content.width, max_lines, needle, self.frame());
                     item_heights.push(lines.len());
                     total_lines += lines.len();
-                    ListItem::new(lines)
+                    let widgets: Vec<Line> = lines.iter().map(|line| line.line.clone()).collect();
+                    rendered_lines.push(lines);
+                    ListItem::new(widgets)
                 })
                 .collect();
 
@@ -272,6 +271,29 @@ impl StatefulWidget for ChatWidget<'_> {
 
             block.render(msgs_area, buf);
             StatefulWidget::render(list, content, buf, &mut state.message_list_state);
+
+            let symbol_width = if state.message_list_state.selected().is_some() {
+                2
+            } else {
+                0
+            };
+            let max_height = content.height as usize;
+            let mut y = content.y;
+            let mut drawn_rows = 0usize;
+
+            for lines in rendered_lines
+                .iter()
+                .skip(state.message_list_state.offset())
+            {
+                if drawn_rows + lines.len() > max_height {
+                    break;
+                }
+                for line in lines {
+                    apply_line_links(line, buf, content, content.x + symbol_width, y);
+                    y += 1;
+                }
+                drawn_rows += lines.len();
+            }
 
             if total_lines > visible {
                 let first_visible_item = state.message_list_state.offset();
@@ -387,7 +409,7 @@ fn message_lines(
     max_lines: Option<usize>,
     needle: Option<&str>,
     animation_frame: u8,
-) -> Vec<Line<'static>> {
+) -> Vec<LinkedLine> {
     let tag = message.chat_id.tag();
     let sender = if message.from_me {
         "You".to_string()
@@ -404,7 +426,7 @@ fn message_lines(
         _ => Style::default().fg(Color::DarkGray),
     };
 
-    let mut result: Vec<Line> = Vec::new();
+    let mut result: Vec<LinkedLine> = Vec::new();
 
     // Gray out messages that haven't been confirmed on the server yet.
     let pending_style = message.pending || message.failed;
@@ -424,13 +446,16 @@ fn message_lines(
             message.sender.clone()
         };
 
-        result.push(Line::from(Span::styled(
-            format!("  {who} replied"),
-            style
-                .add_modifier(Modifier::ITALIC)
-                .add_modifier(Modifier::BOLD)
-                .add_modifier(Modifier::DIM),
-        )));
+        result.push(
+            Line::from(Span::styled(
+                format!("  {who} replied"),
+                style
+                    .add_modifier(Modifier::ITALIC)
+                    .add_modifier(Modifier::BOLD)
+                    .add_modifier(Modifier::DIM),
+            ))
+            .into(),
+        );
     }
 
     let status_suffix = if message.failed {
@@ -468,7 +493,7 @@ fn message_lines(
     // Physical body lines without the header. Media messages lead with the
     // media-type label ("Image:") on its own line; the caption follows below.
     // Plain text messages render the body text directly.
-    let body_lines: Vec<Line> = match &message.media {
+    let body_lines: Vec<LinkedLine> = match &message.media {
         Some(media) => {
             let caption = media
                 .caption
@@ -481,36 +506,42 @@ fn message_lines(
                     // Media message: the media-type label leads on its own
                     // line ("Image:"); the caption follows below, wrapped to
                     // the full body width.
-                    let mut lines: Vec<Line> = Vec::new();
-                    lines.push(Line::from(Span::styled(
-                        format!("{}:", media.kind.label()),
-                        normal_text
-                            .fg(Color::Gray)
-                            .add_modifier(Modifier::DIM)
-                            .add_modifier(Modifier::BOLD)
-                            .add_modifier(Modifier::ITALIC),
-                    )));
+                    let mut lines: Vec<LinkedLine> = Vec::new();
+                    lines.push(
+                        Line::from(Span::styled(
+                            format!("{}:", media.kind.label()),
+                            normal_text
+                                .fg(Color::Gray)
+                                .add_modifier(Modifier::DIM)
+                                .add_modifier(Modifier::BOLD)
+                                .add_modifier(Modifier::ITALIC),
+                        ))
+                        .into(),
+                    );
 
                     for text_line in styled_lines(caption) {
                         for chunk in wrap_styled(&text_line, available.max(1)) {
                             any_truncated |= chunk.truncated;
-                            lines.push(Line::from(body_spans(&chunk.spans, needle, normal_text)));
+                            lines.push(body_spans(&chunk.spans, needle, normal_text));
                         }
                     }
 
                     lines
                 }
-                None => vec![Line::from(vec![Span::styled(
-                    match (message.pending, media.file_name.as_deref()) {
-                        (true, Some(name)) => format!("{}: {name}", media.kind.label()),
-                        _ => format!("{}, click to show", media.kind.label()),
-                    },
-                    style.add_modifier(Modifier::ITALIC),
-                )])],
+                None => vec![
+                    Line::from(vec![Span::styled(
+                        match (message.pending, media.file_name.as_deref()) {
+                            (true, Some(name)) => format!("{}: {name}", media.kind.label()),
+                            _ => format!("{}, click to show", media.kind.label()),
+                        },
+                        style.add_modifier(Modifier::ITALIC),
+                    )])
+                    .into(),
+                ],
             }
         }
         None => {
-            let mut lines: Vec<Line> = Vec::new();
+            let mut lines: Vec<LinkedLine> = Vec::new();
             let text_lines = styled_lines(&message.text);
             let mut text_lines = text_lines.iter();
 
@@ -522,14 +553,14 @@ fn message_lines(
                 };
                 any_truncated |= first_chunks.iter().any(|chunk| chunk.truncated);
                 for chunk in first_chunks {
-                    lines.push(Line::from(body_spans(&chunk.spans, needle, normal_text)));
+                    lines.push(body_spans(&chunk.spans, needle, normal_text));
                 }
             }
 
             for line in text_lines {
                 for chunk in wrap_styled(line, available) {
                     any_truncated |= chunk.truncated;
-                    lines.push(Line::from(body_spans(&chunk.spans, needle, normal_text)));
+                    lines.push(body_spans(&chunk.spans, needle, normal_text));
                 }
             }
             lines
@@ -537,14 +568,24 @@ fn message_lines(
     };
 
     let mut body_lines = body_lines.into_iter();
-    if let Some(first) = body_lines.next() {
+    if let Some(mut first) = body_lines.next() {
+        let prefix_chars = head.chars().count() + 2;
+        
+        for link in &mut first.links {
+            link.start += prefix_chars;
+            link.end += prefix_chars;
+        }
+
         let mut spans = vec![Span::styled(head, style), Span::raw("  ")];
-        spans.extend(first);
-        result.push(Line::from(spans));
+        spans.extend(first.line.spans);
+        result.push(LinkedLine {
+            line: Line::from(spans),
+            links: first.links,
+        });
 
         result.extend(body_lines);
     } else {
-        result.push(Line::from(vec![Span::styled(head, style), Span::raw("  ")]));
+        result.push(Line::from(vec![Span::styled(head, style), Span::raw("  ")]).into());
     }
 
     // Check if we need to truncate due to max_lines
@@ -553,7 +594,8 @@ fn message_lines(
         Style::default()
             .fg(Color::DarkGray)
             .add_modifier(Modifier::ITALIC),
-    ));
+    ))
+    .into();
 
     if let Some(max) = max_lines
         && result.len() > max
@@ -582,11 +624,20 @@ fn message_lines(
 
 /// Convert styled runs into ratatui spans, overlaying the search highlight on
 /// every case-insensitive occurrence of `needle`.
-fn body_spans(runs: &[StyledRun], needle: Option<&str>, base: Style) -> Vec<Span<'static>> {
+fn body_spans(runs: &[StyledRun], needle: Option<&str>, base: Style) -> LinkedLine {
+    let links = line_links_from_runs(runs, 0);
     let chars: Vec<(char, TextStyle)> = runs
         .iter()
         .flat_map(|run| {
-            let style = run.style;
+            let style = if run.link.is_some() {
+                run.style
+                    | TextStyle {
+                        link: true,
+                        ..TextStyle::default()
+                    }
+            } else {
+                run.style
+            };
             run.text.chars().map(move |ch| (ch, style))
         })
         .collect();
@@ -643,7 +694,10 @@ fn body_spans(runs: &[StyledRun], needle: Option<&str>, base: Style) -> Vec<Span
     if spans.is_empty() {
         spans.push(Span::styled(String::new(), base));
     }
-    spans
+    LinkedLine {
+        line: Line::from(spans),
+        links,
+    }
 }
 
 /// Number of visual rows the Write box needs for the given text at `width` columns, counting
@@ -678,7 +732,7 @@ pub(crate) fn format_timestamp(secs: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::{Chat, ChatId, MediaKind, MessageMedia, Text, TextSpan};
+    use crate::backend::{Chat, ChatId, MediaKind, MessageMedia, Text, TextLink, TextSpan};
     use crate::tui::chat::OpenChat;
     use ratatui::buffer::Cell;
     use ratatui::widgets::ListState;
@@ -722,6 +776,7 @@ mod tests {
         vec![StyledRun {
             text: text.to_string(),
             style: TextStyle::default(),
+            link: None,
         }]
     }
 
@@ -1058,10 +1113,17 @@ mod tests {
             style,
         );
         assert_eq!(
-            spans.iter().map(|s| s.to_string()).collect::<String>(),
+            spans
+                .line
+                .spans
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<String>(),
             "say Hello then hello again"
         );
         let highlighted = spans
+            .line
+            .spans
             .iter()
             .filter(|s| s.style.bg == Some(Color::Yellow))
             .count();
@@ -1072,17 +1134,17 @@ mod tests {
     fn body_spans_without_needle_is_a_single_span() {
         let style = Style::default().fg(Color::Gray);
         let spans = body_spans(&plain_runs("plain text"), None, style);
-        assert_eq!(spans.len(), 1);
-        assert_eq!(spans[0].to_string(), "plain text");
-        assert_eq!(spans[0].style, style);
+        assert_eq!(spans.line.spans.len(), 1);
+        assert_eq!(spans.line.spans[0].to_string(), "plain text");
+        assert_eq!(spans.line.spans[0].style, style);
     }
 
     #[test]
     fn body_spans_ignores_empty_needle() {
         let style = Style::default().fg(Color::Gray);
         let spans = body_spans(&plain_runs("plain text"), Some(""), style);
-        assert_eq!(spans.len(), 1);
-        assert_eq!(spans[0].to_string(), "plain text");
+        assert_eq!(spans.line.spans.len(), 1);
+        assert_eq!(spans.line.spans[0].to_string(), "plain text");
     }
 
     #[test]
@@ -1271,6 +1333,75 @@ mod tests {
         assert_eq!(ellipsis.to_string(), "abcdefg…");
         assert!(ellipsis.style.add_modifier.contains(Modifier::BOLD));
         assert!(lines[1].to_string().contains("Press Enter"));
+    }
+
+    #[test]
+    fn message_lines_retains_full_link_target_when_rendered_url_is_truncated() {
+        let full_url = "https://example.com/some/very/long/path?query=value";
+        let mut msg = message("");
+        msg.text = Text::from_spans_and_links(
+            full_url,
+            [],
+            [TextLink {
+                start: 0,
+                end: full_url.chars().count(),
+                url: full_url.into(),
+            }],
+        );
+        let lines = message_lines(&msg, 12, None, None, 0);
+        assert_eq!(lines.len(), 2, "truncated body line + truncation hint");
+        assert!(lines[0].to_string().contains('…'));
+        assert!(!lines[0].to_string().contains(full_url));
+        assert_eq!(lines[0].links.len(), 1);
+        assert_eq!(lines[0].links[0].url, full_url);
+        assert_eq!(lines[0].links[0].end - lines[0].links[0].start, 10);
+        let link_span = span_text(&lines[0], "…");
+        assert_eq!(link_span.style.fg, Some(Color::LightBlue));
+        assert!(link_span.style.add_modifier.contains(Modifier::UNDERLINED));
+    }
+
+    #[test]
+    fn rendered_chat_cells_carry_full_osc8_link_target() {
+        let full_url = "https://example.com/some/very/long/path?query=value";
+        let mut state = open_chat_state();
+        let mut msg = message("");
+        msg.text = Text::from_spans_and_links(
+            full_url,
+            [],
+            [TextLink {
+                start: 0,
+                end: full_url.chars().count(),
+                url: full_url.into(),
+            }],
+        );
+        state.open_chat.as_mut().unwrap().history = vec![msg];
+        state.message_list_state.select(Some(0));
+
+        let mut write = TextArea::default();
+        let mut buf = Buffer::empty(PANE);
+        ChatWidget::new(
+            Focus::Chat,
+            true,
+            &mut write,
+            5,
+            Line::default(),
+            None,
+            None,
+            None,
+            0,
+        )
+        .render(PANE, &mut buf, &mut state);
+
+        let symbols: Vec<&str> = MESSAGES.positions().map(|pos| buf[pos].symbol()).collect();
+        let open = format!("\x1b]8;;{full_url}\x1b\\");
+        assert!(
+            symbols.iter().any(|symbol| symbol.contains(&open)),
+            "rendered link cells should carry the full OSC 8 target"
+        );
+        assert!(
+            symbols.iter().any(|symbol| symbol.contains('…')),
+            "the visible label should still be truncated"
+        );
     }
 
     #[test]

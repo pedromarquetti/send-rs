@@ -3,9 +3,10 @@ use ratatui::widgets::{Block, Clear, Paragraph};
 use std::fmt::Debug;
 use std::time::Instant;
 
-use crate::backend::{ChatId, Message, MessageAction, MessageId, OutboundMessage, Text};
+use crate::backend::{ChatId, Message, MessageAction, MessageId, OutboundMessage, Text, TextStyle};
 use crate::helpers::{
-    apply_text_style, calc_height, popup_area, styled_lines, wrap_styled, wrap_text,
+    LinkedLine, apply_linked_lines, apply_text_style, calc_height, line_links_from_runs,
+    popup_area, styled_lines, wrap_styled, wrap_text,
 };
 use crate::tui::chat::chat_widget::format_timestamp;
 use crate::tui::image::{ImageWidget, ImageWidgetState, VideoWidget, VideoWidgetState};
@@ -296,7 +297,7 @@ impl StatefulWidget for &mut PopUp {
                     .title(" Message ")
                     .border_style(border_style);
 
-                let mut content_lines: Vec<Line> = Vec::new();
+                let mut content_lines: Vec<LinkedLine> = Vec::new();
                 let status = if msg.failed {
                     if msg.media.is_some() {
                         " ⚠ upload failed"
@@ -311,12 +312,15 @@ impl StatefulWidget for &mut PopUp {
 
                 let head = format!("{} {}{status}", msg.sender, format_timestamp(msg.timestamp));
 
-                content_lines.push(Line::from(Span::styled(
-                    head,
-                    Style::default()
-                        .fg(Color::DarkGray)
-                        .add_modifier(Modifier::BOLD),
-                )));
+                content_lines.push(
+                    Line::from(Span::styled(
+                        head,
+                        Style::default()
+                            .fg(Color::DarkGray)
+                            .add_modifier(Modifier::BOLD),
+                    ))
+                    .into(),
+                );
 
                 if let Some(media) = &msg.media {
                     let file_name = media.file_name.as_deref().unwrap_or("media");
@@ -326,12 +330,15 @@ impl StatefulWidget for &mut PopUp {
                         format!("  {}: click to show", media.kind.label())
                     };
 
-                    content_lines.push(Line::from(Span::styled(
-                        media_label,
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
-                    )));
+                    content_lines.push(
+                        Line::from(Span::styled(
+                            media_label,
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD),
+                        ))
+                        .into(),
+                    );
 
                     let media_note = if msg.failed {
                         String::from("  Upload failed")
@@ -344,19 +351,22 @@ impl StatefulWidget for &mut PopUp {
                         String::from("  Terminal media preview is not implemented yet ")
                     };
 
-                    content_lines.push(Line::from(Span::styled(
-                        media_note,
-                        Style::default()
-                            .fg(Color::DarkGray)
-                            .add_modifier(Modifier::ITALIC),
-                    )));
+                    content_lines.push(
+                        Line::from(Span::styled(
+                            media_note,
+                            Style::default()
+                                .fg(Color::DarkGray)
+                                .add_modifier(Modifier::ITALIC),
+                        ))
+                        .into(),
+                    );
 
                     if let Some(caption) = media
                         .caption
                         .as_ref()
                         .filter(|caption| !caption.trim().is_empty())
                     {
-                        content_lines.push(Line::from(Span::raw("")));
+                        content_lines.push(Line::from(Span::raw("")).into());
 
                         content_lines.extend(styled_wrapped_lines(
                             caption,
@@ -369,17 +379,23 @@ impl StatefulWidget for &mut PopUp {
 
                 // Quote the original message this one replies to (if any).
                 if let Some(reply) = &msg.reply_ctx {
-                    content_lines.push(Line::from(Span::styled(
-                        "  ─ Reply to:",
-                        Style::default()
-                            .fg(Color::DarkGray)
-                            .add_modifier(Modifier::BOLD),
-                    )));
+                    content_lines.push(
+                        Line::from(Span::styled(
+                            "  ─ Reply to:",
+                            Style::default()
+                                .fg(Color::DarkGray)
+                                .add_modifier(Modifier::BOLD),
+                        ))
+                        .into(),
+                    );
 
-                    content_lines.push(Line::from(Span::styled(
-                        format!("    {} {}", reply.sender, format_timestamp(reply.timestamp)),
-                        Style::default().fg(Color::DarkGray),
-                    )));
+                    content_lines.push(
+                        Line::from(Span::styled(
+                            format!("    {} {}", reply.sender, format_timestamp(reply.timestamp)),
+                            Style::default().fg(Color::DarkGray),
+                        ))
+                        .into(),
+                    );
 
                     content_lines.extend(styled_wrapped_lines(
                         &reply.text,
@@ -387,14 +403,14 @@ impl StatefulWidget for &mut PopUp {
                         Style::default().fg(Color::DarkGray),
                         "    ",
                     ));
-                    content_lines.push(Line::from(Span::raw("")));
+                    content_lines.push(Line::from(Span::raw("")).into());
                 }
 
                 if msg.media.is_none() {
                     let body_lines =
                         styled_wrapped_lines(&msg.text, content_width, Style::default(), "");
                     if body_lines.is_empty() {
-                        content_lines.push(Line::from(Span::raw("")));
+                        content_lines.push(Line::from(Span::raw("")).into());
                     } else {
                         content_lines.extend(body_lines);
                     }
@@ -427,11 +443,25 @@ impl StatefulWidget for &mut PopUp {
                     .scroll_idx
                     .min(total_lines.saturating_sub(viewport_height));
 
-                let paragraph = Paragraph::new(content_lines)
-                    .style(text_style)
-                    .scroll((state.scroll_idx as u16, 0))
-                    .block(block);
+                let paragraph = Paragraph::new(
+                    content_lines
+                        .iter()
+                        .map(|line| line.line.clone())
+                        .collect::<Vec<_>>(),
+                )
+                .style(text_style)
+                .scroll((state.scroll_idx as u16, 0))
+                .block(block);
                 paragraph.render(popup_area, buf);
+                apply_linked_lines(
+                    &content_lines,
+                    buf,
+                    popup_area.inner(Margin {
+                        vertical: 1,
+                        horizontal: 1,
+                    }),
+                    state.scroll_idx,
+                );
 
                 let options_paragraph = Paragraph::new(options_line).style(text_style);
                 options_paragraph.render(split[2], buf);
@@ -485,9 +515,15 @@ impl StatefulWidget for &mut PopUp {
                         Style::default(),
                         "",
                     );
-                    Paragraph::new(caption_lines)
-                        .scroll((state.scroll_idx as u16, 0))
-                        .render(split_hor[1], buf);
+                    Paragraph::new(
+                        caption_lines
+                            .iter()
+                            .map(|line| line.line.clone())
+                            .collect::<Vec<_>>(),
+                    )
+                    .scroll((state.scroll_idx as u16, 0))
+                    .render(split_hor[1], buf);
+                    apply_linked_lines(&caption_lines, buf, split_hor[1], state.scroll_idx);
                 }
 
                 Paragraph::new(message_actions_line(msg)).render(split_vert[1], buf);
@@ -570,9 +606,15 @@ impl StatefulWidget for &mut PopUp {
                         Style::default(),
                         "",
                     );
-                    Paragraph::new(caption_lines)
-                        .scroll((state.scroll_idx as u16, 0))
-                        .render(split_hor[1], buf);
+                    Paragraph::new(
+                        caption_lines
+                            .iter()
+                            .map(|line| line.line.clone())
+                            .collect::<Vec<_>>(),
+                    )
+                    .scroll((state.scroll_idx as u16, 0))
+                    .render(split_hor[1], buf);
+                    apply_linked_lines(&caption_lines, buf, split_hor[1], state.scroll_idx);
                 }
 
                 Paragraph::new(content_lines).render(split_hor[0], buf);
@@ -695,15 +737,21 @@ impl StatefulWidget for &mut PopUp {
                         Style::default(),
                         "",
                     );
-                    Paragraph::new(caption_lines)
-                        // TODO: add universal scrollbar + scroll limits for captions
-                        // in media:
-                        // 1. currently the user can scroll more than the actual
-                        //    content
-                        // 2. The user should have a visual representation of how far
-                        //    he has scrolled, maybe make a local wrapper widget?
-                        .scroll((state.scroll_idx as u16, 0))
-                        .render(split_hor[1], buf);
+                    Paragraph::new(
+                        caption_lines
+                            .iter()
+                            .map(|line| line.line.clone())
+                            .collect::<Vec<_>>(),
+                    )
+                    // TODO: add universal scrollbar + scroll limits for captions
+                    // in media:
+                    // 1. currently the user can scroll more than the actual
+                    //    content
+                    // 2. The user should have a visual representation of how far
+                    //    he has scrolled, maybe make a local wrapper widget?
+                    .scroll((state.scroll_idx as u16, 0))
+                    .render(split_hor[1], buf);
+                    apply_linked_lines(&caption_lines, buf, split_hor[1], state.scroll_idx);
                 }
 
                 Paragraph::new(message_actions_line(msg))
@@ -764,27 +812,33 @@ fn progress_strip(ratio: f64, width: usize) -> String {
 /// Split styled text into lines, wrap each line to the available width and
 /// apply the base tone plus formatting. `width` is the total line width;
 /// `indent` is prefixed to every visual line and counts against the wrap width.
-fn styled_wrapped_lines(
-    text: &Text,
-    width: usize,
-    base: Style,
-    indent: &str,
-) -> Vec<Line<'static>> {
+fn styled_wrapped_lines(text: &Text, width: usize, base: Style, indent: &str) -> Vec<LinkedLine> {
     let wrap_width = width.saturating_sub(indent.chars().count());
+    let indent_chars = indent.chars().count();
     let mut lines = Vec::new();
     for text_line in styled_lines(text) {
         for chunk in wrap_styled(&text_line, wrap_width) {
+            let links = line_links_from_runs(&chunk.spans, indent_chars);
             let mut spans: Vec<Span<'static>> = Vec::new();
             if !indent.is_empty() {
                 spans.push(Span::styled(indent.to_string(), base));
             }
-            spans.extend(
-                chunk
-                    .spans
-                    .into_iter()
-                    .map(|run| Span::styled(run.text, apply_text_style(base, run.style))),
-            );
-            lines.push(Line::from(spans));
+            spans.extend(chunk.spans.into_iter().map(|run| {
+                let style = if run.link.is_some() {
+                    run.style
+                        | TextStyle {
+                            link: true,
+                            ..TextStyle::default()
+                        }
+                } else {
+                    run.style
+                };
+                Span::styled(run.text, apply_text_style(base, style))
+            }));
+            lines.push(LinkedLine {
+                line: Line::from(spans),
+                links,
+            });
         }
     }
     lines
@@ -809,4 +863,43 @@ fn message_actions_line(msg: &Message) -> Line<'static> {
         .collect();
 
     Line::from(options_spans)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::TextLink;
+    use crate::helpers::LineLink;
+
+    #[test]
+    fn styled_wrapped_lines_preserves_link_target_when_truncated() {
+        let url = "https://example.com/full-target";
+        let text = Text::from_spans_and_links(
+            "abcdefghij",
+            [],
+            [TextLink {
+                start: 0,
+                end: 10,
+                url: url.into(),
+            }],
+        );
+        let lines = styled_wrapped_lines(&text, 6, Style::default(), "  ");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].to_string(), "  abc…");
+        assert_eq!(
+            lines[0].links,
+            vec![LineLink {
+                start: 2,
+                end: 6,
+                url: url.into(),
+            }]
+        );
+        let linked = lines[0]
+            .spans
+            .iter()
+            .find(|span| span.to_string().contains('…'))
+            .unwrap();
+        assert_eq!(linked.style.fg, Some(Color::LightBlue));
+        assert!(linked.style.add_modifier.contains(Modifier::UNDERLINED));
+    }
 }

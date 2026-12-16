@@ -1,9 +1,13 @@
-use std::time::SystemTime;
+use std::{num::NonZeroU16, ops::Deref, time::SystemTime};
 
 use qrcode::{QrCode, render::unicode::Dense1x2};
-use ratatui::{layout::Flex, prelude::*};
+use ratatui::{
+    buffer::{Cell, CellDiffOption},
+    layout::Flex,
+    prelude::*,
+};
 
-use crate::backend::{MessageAction, Text, TextSpan, TextStyle};
+use crate::backend::{MessageAction, Text, TextLink, TextSpan, TextStyle};
 
 /// Relative "x ago" label for an epoch-seconds timestamp. Accepts any integer
 /// unix-time type (`i32`, `i64`, …) so both backends share one implementation.
@@ -103,11 +107,12 @@ pub fn render_qr(payload: &str) -> String {
     }
 }
 
-/// A contiguous run of characters sharing one provider-neutral text style.
+/// A contiguous run of characters sharing one provider-neutral text style and link target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StyledRun {
     pub text: String,
     pub style: TextStyle,
+    pub link: Option<String>,
 }
 
 /// One wrapped visual line, preserving styles and whether a word was truncated.
@@ -115,6 +120,45 @@ pub struct StyledRun {
 pub struct WrappedChunk {
     pub spans: Vec<StyledRun>,
     pub truncated: bool,
+}
+
+/// A clickable link range within one rendered line (character indices).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineLink {
+    pub start: usize,
+    pub end: usize,
+    pub url: String,
+}
+
+/// A rendered line plus the link targets its visible characters should carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkedLine {
+    pub line: Line<'static>,
+    pub links: Vec<LineLink>,
+}
+
+impl Deref for LinkedLine {
+    type Target = Line<'static>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.line
+    }
+}
+
+impl From<Line<'static>> for LinkedLine {
+    fn from(line: Line<'static>) -> Self {
+        Self {
+            line,
+            links: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StyledChar {
+    ch: char,
+    style: TextStyle,
+    link: Option<String>,
 }
 
 /// Word-wraps a text line into chunks that fit within `max_width` characters.
@@ -126,8 +170,8 @@ pub fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
         .collect()
 }
 
-/// Word-wrap a single styled line, preserving each character's style across
-/// wraps, collapsed whitespace, and truncated long words.
+/// Word-wrap a single styled line, preserving each character's style and link
+/// target across wraps, collapsed whitespace, and truncated long words.
 pub fn wrap_styled(text: &Text, max_width: usize) -> Vec<WrappedChunk> {
     let chars = styled_chars(text);
     if max_width == 0 {
@@ -137,26 +181,30 @@ pub fn wrap_styled(text: &Text, max_width: usize) -> Vec<WrappedChunk> {
         }];
     }
 
-    let mut words: Vec<Vec<(char, TextStyle)>> = Vec::new();
-    let mut separators: Vec<TextStyle> = Vec::new();
-    let mut word: Vec<(char, TextStyle)> = Vec::new();
-    let mut whitespace_style: Option<TextStyle> = None;
+    let mut words: Vec<Vec<StyledChar>> = Vec::new();
+    let mut separators: Vec<StyledChar> = Vec::new();
+    let mut word: Vec<StyledChar> = Vec::new();
+    let mut whitespace_style: Option<(TextStyle, Option<String>)> = None;
 
-    for &(ch, style) in &chars {
-        if ch.is_whitespace() {
+    for ch in &chars {
+        if ch.ch.is_whitespace() {
             if !word.is_empty() {
                 words.push(std::mem::take(&mut word));
                 whitespace_style = None;
             }
             if whitespace_style.is_none() {
-                whitespace_style = Some(style);
+                whitespace_style = Some((ch.style, ch.link.clone()));
             }
         } else {
             if word.is_empty() && !words.is_empty() {
-                separators.push(whitespace_style.unwrap_or_default());
-                whitespace_style = None;
+                let (style, link) = whitespace_style.take().unwrap_or_default();
+                separators.push(StyledChar {
+                    ch: ' ',
+                    style,
+                    link,
+                });
             }
-            word.push((ch, style));
+            word.push(ch.clone());
         }
     }
     if !word.is_empty() {
@@ -171,7 +219,7 @@ pub fn wrap_styled(text: &Text, max_width: usize) -> Vec<WrappedChunk> {
     }
 
     let mut chunks: Vec<WrappedChunk> = Vec::new();
-    let mut current: Vec<(char, TextStyle)> = Vec::new();
+    let mut current: Vec<StyledChar> = Vec::new();
 
     for (word_idx, word) in words.into_iter().enumerate() {
         let word_width = word.len();
@@ -185,9 +233,13 @@ pub fn wrap_styled(text: &Text, max_width: usize) -> Vec<WrappedChunk> {
         } else if fits {
             let separator = separators
                 .get(word_idx.saturating_sub(1))
-                .copied()
-                .unwrap_or_default();
-            current.push((' ', separator));
+                .cloned()
+                .unwrap_or(StyledChar {
+                    ch: ' ',
+                    style: TextStyle::default(),
+                    link: None,
+                });
+            current.push(separator);
             current.extend(word);
         } else {
             chunks.push(WrappedChunk {
@@ -217,73 +269,105 @@ pub fn wrap_styled(text: &Text, max_width: usize) -> Vec<WrappedChunk> {
     chunks
 }
 
-fn truncate_word(word: &[(char, TextStyle)], max_width: usize) -> WrappedChunk {
+fn truncate_word(word: &[StyledChar], max_width: usize) -> WrappedChunk {
     let kept = max_width.saturating_sub(1);
-    let mut truncated: Vec<(char, TextStyle)> = word.iter().take(kept).copied().collect();
-    let ellipsis_style = truncated
+    let mut truncated: Vec<StyledChar> = word.iter().take(kept).cloned().collect();
+    let (ellipsis_style, ellipsis_link) = truncated
         .last()
         .or_else(|| word.first())
-        .map(|(_, style)| *style)
+        .map(|ch| (ch.style, ch.link.clone()))
         .unwrap_or_default();
-    truncated.push(('…', ellipsis_style));
+    truncated.push(StyledChar {
+        ch: '…',
+        style: ellipsis_style,
+        link: ellipsis_link,
+    });
     WrappedChunk {
         spans: runs_from_chars(&truncated),
         truncated: true,
     }
 }
 
-fn styled_chars(text: &Text) -> Vec<(char, TextStyle)> {
-    let mut chars: Vec<(char, TextStyle)> = text
+fn styled_chars(text: &Text) -> Vec<StyledChar> {
+    let mut chars: Vec<StyledChar> = text
         .plain()
         .chars()
-        .map(|ch| (ch, TextStyle::default()))
+        .map(|ch| StyledChar {
+            ch,
+            style: TextStyle::default(),
+            link: None,
+        })
         .collect();
     for span in text.spans() {
         let start = span.start.min(chars.len());
         let end = span.end.min(chars.len());
         for slot in &mut chars[start..end] {
-            slot.1 = slot.1 | span.style;
+            slot.style = slot.style | span.style;
+        }
+    }
+    for link in text.links() {
+        let start = link.start.min(chars.len());
+        let end = link.end.min(chars.len());
+        for slot in &mut chars[start..end] {
+            if slot.link.is_none() {
+                slot.link = Some(link.url.clone());
+            }
         }
     }
     chars
 }
 
-fn runs_from_chars(chars: &[(char, TextStyle)]) -> Vec<StyledRun> {
+fn runs_from_chars(chars: &[StyledChar]) -> Vec<StyledRun> {
     let mut runs: Vec<StyledRun> = Vec::new();
-    for &(ch, style) in chars {
+    for ch in chars {
         match runs.last_mut() {
-            Some(run) if run.style == style => run.text.push(ch),
+            Some(run) if run.style == ch.style && run.link == ch.link => run.text.push(ch.ch),
             _ => runs.push(StyledRun {
-                text: ch.to_string(),
-                style,
+                text: ch.ch.to_string(),
+                style: ch.style,
+                link: ch.link.clone(),
             }),
         }
     }
     runs
 }
 
-fn chars_to_text(chars: &[(char, TextStyle)]) -> Text {
+fn chars_to_text(chars: &[StyledChar]) -> Text {
     let mut plain = String::with_capacity(chars.len());
     let mut spans: Vec<TextSpan> = Vec::new();
-    for (idx, &(ch, style)) in chars.iter().enumerate() {
-        plain.push(ch);
-        if style == TextStyle::default() {
-            continue;
+    let mut links: Vec<TextLink> = Vec::new();
+    for (idx, ch) in chars.iter().enumerate() {
+        plain.push(ch.ch);
+        if ch.style != TextStyle::default() {
+            if let Some(last) = spans.last_mut()
+                && last.end == idx
+                && last.style == ch.style
+            {
+                last.end = idx + 1;
+            } else {
+                spans.push(TextSpan {
+                    start: idx,
+                    end: idx + 1,
+                    style: ch.style,
+                });
+            }
         }
-        if let Some(last) = spans.last_mut()
-            && last.end == idx
-            && last.style == style
-        {
-            last.end = idx + 1;
-        } else {
-            spans.push(TextSpan {
-                start: idx,
-                end: idx + 1,
-                style,
-            });
+        if let Some(url) = &ch.link {
+            if let Some(last) = links.last_mut()
+                && last.end == idx
+                && last.url == *url
+            {
+                last.end = idx + 1;
+            } else {
+                links.push(TextLink {
+                    start: idx,
+                    end: idx + 1,
+                    url: url.clone(),
+                });
+            }
         }
     }
-    Text::from_spans(plain, spans)
+    Text::from_spans_and_links(plain, spans, links)
 }
 
 /// Split styled text into lines using the same line-ending rules as `str::lines`,
@@ -291,16 +375,16 @@ fn chars_to_text(chars: &[(char, TextStyle)]) -> Text {
 pub fn styled_lines(text: &Text) -> Vec<Text> {
     let chars = styled_chars(text);
     let mut lines = Vec::new();
-    let mut current: Vec<(char, TextStyle)> = Vec::new();
-    for &(ch, style) in &chars {
-        if ch == '\n' {
-            if current.last().is_some_and(|(c, _)| *c == '\r') {
+    let mut current: Vec<StyledChar> = Vec::new();
+    for ch in &chars {
+        if ch.ch == '\n' {
+            if current.last().is_some_and(|last| last.ch == '\r') {
                 current.pop();
             }
             lines.push(chars_to_text(&current));
             current.clear();
         } else {
-            current.push((ch, style));
+            current.push(ch.clone());
         }
     }
     if !current.is_empty() {
@@ -314,17 +398,115 @@ pub fn trim_styled(text: &Text) -> Text {
     let chars = styled_chars(text);
     let start = chars
         .iter()
-        .position(|(ch, _)| !ch.is_whitespace())
+        .position(|ch| !ch.ch.is_whitespace())
         .unwrap_or(chars.len());
     let end = chars
         .iter()
-        .rposition(|(ch, _)| !ch.is_whitespace())
+        .rposition(|ch| !ch.ch.is_whitespace())
         .map(|idx| idx + 1)
         .unwrap_or(0);
     if start >= end {
         return Text::new(String::new());
     }
     chars_to_text(&chars[start..end])
+}
+
+/// Collect contiguous link ranges for a line built from wrapped styled runs.
+pub fn line_links_from_runs(runs: &[StyledRun], offset: usize) -> Vec<LineLink> {
+    let mut links: Vec<LineLink> = Vec::new();
+    let mut idx = offset;
+    for run in runs {
+        let len = run.text.chars().count();
+        if len == 0 {
+            continue;
+        }
+        if let Some(url) = run.link.as_deref().filter(|url| !url.is_empty()) {
+            if let Some(last) = links.last_mut()
+                && last.end == idx
+                && last.url == url
+            {
+                last.end = idx + len;
+            } else {
+                links.push(LineLink {
+                    start: idx,
+                    end: idx + len,
+                    url: url.to_string(),
+                });
+            }
+        }
+        idx += len;
+    }
+    links
+}
+
+/// Wrap the visible cells of one rendered line with OSC 8 hyperlink sequences.
+///
+/// Each cell carries its own opening and closing sequence so partial buffer
+/// redraws keep the hyperlink regardless of which cell changed. The cell's
+/// forced width keeps ratatui's diffing aligned with the visible glyph.
+pub fn apply_line_links(line: &LinkedLine, buf: &mut Buffer, area: Rect, x: u16, y: u16) {
+    if line.links.is_empty() || y < area.y || y >= area.bottom() {
+        return;
+    }
+
+    let mut char_idx = 0usize;
+    let mut col = 0u16;
+    for span in &line.line.spans {
+        for grapheme in span.styled_graphemes(span.style) {
+            let glyph_chars = grapheme.symbol.chars().count();
+            let glyph_end = char_idx + glyph_chars;
+            let width = Span::raw(grapheme.symbol).width();
+            if width > 0
+                && let Some(link) = line
+                    .links
+                    .iter()
+                    .find(|link| link.start < glyph_end && link.end > char_idx)
+            {
+                let cell_x = x.saturating_add(col);
+                if cell_x >= area.left()
+                    && cell_x < area.right()
+                    && let Some(cell) = buf.cell_mut((cell_x, y))
+                {
+                    wrap_cell_with_link(cell, &link.url, width as u16);
+                }
+            }
+            char_idx = glyph_end;
+            col = col.saturating_add(width as u16);
+        }
+    }
+}
+
+/// Apply OSC 8 links to lines rendered by a `Paragraph` at the given viewport
+/// and vertical scroll offset.
+pub fn apply_linked_lines(lines: &[LinkedLine], buf: &mut Buffer, area: Rect, scroll: usize) {
+    for (idx, line) in lines.iter().enumerate().skip(scroll) {
+        let Ok(row) = u16::try_from(idx - scroll) else {
+            break;
+        };
+        let Some(y) = area.y.checked_add(row) else {
+            break;
+        };
+        if y >= area.bottom() {
+            break;
+        }
+        apply_line_links(line, buf, area, area.x, y);
+    }
+}
+
+fn wrap_cell_with_link(cell: &mut Cell, url: &str, width: u16) {
+    let url: String = url.chars().filter(|ch| !ch.is_control()).collect();
+    if url.is_empty() {
+        return;
+    }
+    let symbol = cell.symbol().to_string();
+    if symbol.starts_with("\x1b]8;;") {
+        return;
+    }
+    let wrapped = format!("\x1b]8;;{url}\x1b\\{symbol}\x1b]8;;\x1b\\");
+    cell.set_symbol(&wrapped);
+    if let Some(width) = NonZeroU16::new(width.max(1)) {
+        cell.set_diff_option(CellDiffOption::ForcedWidth(width));
+    }
 }
 
 /// Map provider-neutral text formatting onto a ratatui style, preserving the
@@ -363,7 +545,7 @@ pub fn apply_text_style(base: Style, style: TextStyle) -> Style {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::{ChatId, Message, MessageId};
+    use crate::backend::{ChatId, Message, MessageId, TextLink};
 
     fn sample_message(from_me: bool, pending: bool, failed: bool) -> Message {
         Message {
@@ -385,6 +567,14 @@ mod tests {
 
     fn span(start: usize, end: usize, style: TextStyle) -> TextSpan {
         TextSpan { start, end, style }
+    }
+
+    fn link(start: usize, end: usize, url: &str) -> TextLink {
+        TextLink {
+            start,
+            end,
+            url: url.into(),
+        }
     }
 
     fn bold() -> TextStyle {
@@ -423,6 +613,7 @@ mod tests {
             vec![StyledRun {
                 text: "hello".into(),
                 style: bold(),
+                link: None,
             }]
         );
         assert_eq!(
@@ -430,6 +621,7 @@ mod tests {
             vec![StyledRun {
                 text: "world".into(),
                 style: italic(),
+                link: None,
             }]
         );
 
@@ -441,14 +633,17 @@ mod tests {
                 StyledRun {
                     text: "hello".into(),
                     style: bold(),
+                    link: None,
                 },
                 StyledRun {
                     text: " ".into(),
                     style: TextStyle::default(),
+                    link: None,
                 },
                 StyledRun {
                     text: "world".into(),
                     style: italic(),
+                    link: None,
                 },
             ]
         );
@@ -460,6 +655,7 @@ mod tests {
             vec![StyledRun {
                 text: "hello world".into(),
                 style: bold(),
+                link: None,
             }]
         );
     }
@@ -476,10 +672,12 @@ mod tests {
                 StyledRun {
                     text: "he".into(),
                     style: bold(),
+                    link: None,
                 },
                 StyledRun {
                     text: "llo".into(),
                     style: italic(),
+                    link: None,
                 },
             ]
         );
@@ -497,10 +695,12 @@ mod tests {
                 StyledRun {
                     text: "ab".into(),
                     style: bold(),
+                    link: None,
                 },
                 StyledRun {
                     text: "c…".into(),
                     style: italic(),
+                    link: None,
                 },
             ]
         );
@@ -517,6 +717,7 @@ mod tests {
             vec![StyledRun {
                 text: "abcd…".into(),
                 style: bold(),
+                link: None,
             }]
         );
     }
@@ -759,5 +960,164 @@ mod tests {
             art.contains("Waiting for a QR code..."),
             "empty payload should show a waiting notice, got: {art:?}"
         );
+    }
+
+    #[test]
+    fn wrap_styled_truncated_link_keeps_full_target() {
+        let url = "https://example.com/very/long/target";
+        let text = Text::from_spans_and_links("abcdefghij", [], [link(0, 10, url)]);
+        let chunks = wrap_styled(&text, 5);
+        assert_eq!(chunks.len(), 1);
+        assert!(chunks[0].truncated);
+        assert_eq!(
+            chunks[0].spans,
+            vec![StyledRun {
+                text: "abcd…".into(),
+                style: TextStyle::default(),
+                link: Some(url.into()),
+            }]
+        );
+    }
+
+    #[test]
+    fn wrap_styled_preserves_links_across_wrapped_words_and_lines() {
+        let url = "https://example.com/shared";
+        let text = Text::from_spans_and_links(
+            "alpha beta\ngamma delta",
+            [],
+            [link(6, 10, url), link(11, 16, url)],
+        );
+        let lines = styled_lines(&text);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].links(), &[link(6, 10, url)]);
+        assert_eq!(lines[1].links(), &[link(0, 5, url)]);
+
+        let first = wrap_styled(&lines[0], 5);
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].spans[0].link, None);
+        assert_eq!(first[1].spans[0].link.as_deref(), Some(url));
+
+        let second = wrap_styled(&lines[1], 5);
+        assert_eq!(second.len(), 2);
+        assert_eq!(second[0].spans[0].link.as_deref(), Some(url));
+        assert_eq!(second[1].spans[0].link, None);
+    }
+
+    #[test]
+    fn styled_lines_and_trim_preserve_links() {
+        let url = "https://example.com/cd";
+        let text = Text::from_spans_and_links("  ab\ncd  ", [], [link(5, 7, url)]);
+        let lines = styled_lines(&text);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].links().is_empty());
+        assert_eq!(lines[1].links(), &[link(0, 2, url)]);
+
+        let trimmed = trim_styled(&text);
+        assert_eq!(trimmed.plain(), "ab\ncd");
+        assert_eq!(trimmed.links(), &[link(3, 5, url)]);
+    }
+
+    #[test]
+    fn line_links_from_runs_tracks_offsets_and_merges_adjacent_same_target() {
+        let url = "https://example.com/target";
+        let runs = vec![
+            StyledRun {
+                text: "  ".into(),
+                style: TextStyle::default(),
+                link: None,
+            },
+            StyledRun {
+                text: "abc".into(),
+                style: bold(),
+                link: Some(url.into()),
+            },
+            StyledRun {
+                text: "de".into(),
+                style: italic(),
+                link: Some(url.into()),
+            },
+            StyledRun {
+                text: "x".into(),
+                style: TextStyle::default(),
+                link: None,
+            },
+        ];
+        assert_eq!(
+            line_links_from_runs(&runs, 3),
+            vec![LineLink {
+                start: 5,
+                end: 10,
+                url: url.into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn apply_line_links_wraps_visible_cells_with_full_target() {
+        let url = "https://example.com/full-target";
+        let line = LinkedLine {
+            line: Line::from(vec![Span::raw("xab…")]),
+            links: vec![LineLink {
+                start: 1,
+                end: 3,
+                url: url.into(),
+            }],
+        };
+        let area = Rect::new(0, 0, 5, 1);
+        let mut buf = Buffer::empty(area);
+        buf.set_string(0, 0, "xab…", Style::default());
+        apply_line_links(&line, &mut buf, area, 0, 0);
+
+        assert_eq!(buf[(0, 0)].symbol(), "x");
+        assert_eq!(
+            buf[(1, 0)].symbol(),
+            format!("\x1b]8;;{url}\x1b\\a\x1b]8;;\x1b\\")
+        );
+        assert_eq!(
+            buf[(2, 0)].symbol(),
+            format!("\x1b]8;;{url}\x1b\\b\x1b]8;;\x1b\\")
+        );
+        assert_eq!(buf[(3, 0)].symbol(), "…");
+        let forced = CellDiffOption::ForcedWidth(NonZeroU16::new(1).unwrap());
+        assert_eq!(buf[(1, 0)].diff_option, forced);
+        assert_eq!(buf[(2, 0)].diff_option, forced);
+        assert_eq!(buf[(0, 0)].diff_option, CellDiffOption::None);
+    }
+
+    #[test]
+    fn apply_linked_lines_respects_scroll_offset() {
+        let first_url = "https://example.com/first";
+        let second_url = "https://example.com/second";
+        let lines = vec![
+            LinkedLine {
+                line: Line::from(vec![Span::raw("one")]),
+                links: vec![LineLink {
+                    start: 0,
+                    end: 3,
+                    url: first_url.into(),
+                }],
+            },
+            LinkedLine {
+                line: Line::from(vec![Span::raw("two")]),
+                links: vec![LineLink {
+                    start: 0,
+                    end: 3,
+                    url: second_url.into(),
+                }],
+            },
+        ];
+        let area = Rect::new(0, 0, 5, 2);
+        let mut buf = Buffer::empty(area);
+        buf.set_string(0, 0, "one", Style::default());
+        buf.set_string(0, 1, "two", Style::default());
+        apply_linked_lines(&lines, &mut buf, area, 1);
+        assert!(
+            buf[(0, 0)]
+                .symbol()
+                .contains(&format!("\x1b]8;;{second_url}\x1b\\"))
+        );
+        assert!(buf[(0, 0)].symbol().contains('t'));
+        assert_eq!(buf[(0, 1)].symbol(), "t");
+        assert!(!buf[(0, 1)].symbol().contains("\x1b]8;;"));
     }
 }

@@ -64,11 +64,11 @@ enum UiEvent {
     MediaSendFinished {
         local_id: MessageId,
         draft: RetryDraft,
-        result: Result<backend::Message, BackendError>,
+        result: Box<Result<backend::Message, BackendError>>,
     },
     WindowFocused(bool),
     Shutdown,
-    Backend(Provider, BackendEvent),
+    Backend(Provider, Box<BackendEvent>),
     /// Wake signal: a background image (re)encode finished; redraw to apply it.
     Redraw,
     HistoryRefreshResult(ChatId, Result<Vec<backend::Message>, BackendError>),
@@ -315,7 +315,10 @@ async fn run_app(
             loop {
                 match backend_rx.recv().await {
                     Ok(event) => {
-                        if forward_tx.send(UiEvent::Backend(provider, event)).is_err() {
+                        if forward_tx
+                            .send(UiEvent::Backend(provider, Box::new(event)))
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -522,11 +525,11 @@ async fn run_app(
                     UiEvent::Backend(provider, backend_event) => {
                         debug!(
                             provider = ?provider,
-                            event = ?std::mem::discriminant(&backend_event),
+                            event = ?std::mem::discriminant(backend_event.as_ref()),
                             "TUI processing backend event, pending render"
                         );
 
-                        let rebuild = matches!(backend_event, BackendEvent::Connected)
+                        let rebuild = matches!(*backend_event, BackendEvent::Connected)
                             && provider.is_enabled(&app.state.config.providers);
 
                         // Asked before the event is consumed: the notice reads
@@ -534,7 +537,7 @@ async fn run_app(
                         // the event is about to act on. A disabled provider
                         // never announces: its events are stale leftovers from
                         // the stop.
-                        let notice = match &backend_event {
+                        let notice = match backend_event.as_ref() {
                             BackendEvent::MessageReceived(message)
                                 if provider.is_enabled(&app.state.config.providers) =>
                             {
@@ -543,7 +546,8 @@ async fn run_app(
                             _ => None,
                         };
 
-                        app.state.handle_backend_event(provider, backend_event);
+                        app.state
+                            .handle_backend_event(provider, *backend_event);
 
                         if let Some(notice) = notice {
                             let dispatch = app.notifier.dispatch(&notice, Instant::now());
@@ -680,7 +684,7 @@ async fn run_app(
                             app.state.dismiss_popup();
                         }
 
-                        app.state.finish_media_send(local_id, draft, result);
+                        app.state.finish_media_send(local_id, draft, *result);
                     }
                     UiEvent::Resize=>{}
                 }
@@ -873,7 +877,7 @@ impl App {
             let _ = tx.send(UiEvent::MediaSendFinished {
                 local_id: id,
                 draft,
-                result,
+                result: Box::new(result),
             });
         });
 
@@ -2665,7 +2669,7 @@ mod tests {
                 result,
             } => {
                 app.uploads.remove(&local_id);
-                app.state.finish_media_send(local_id, draft, result);
+                app.state.finish_media_send(local_id, draft, *result);
             }
             _ => panic!("expected a media send result"),
         }
