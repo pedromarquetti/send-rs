@@ -2348,6 +2348,7 @@ impl App {
         if let Some(open) = &self.state.chat_state.open_chat {
             debug!(
                 chat = %open.chat.contact_name,
+                chat_id= %open.chat.id,
                 history_len = open.history.len(),
                 focus = ?self.state.focus,
                 "TUI render complete"

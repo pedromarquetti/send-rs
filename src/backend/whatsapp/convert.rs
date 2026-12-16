@@ -157,6 +157,15 @@ pub(super) fn name_from_lid_pn(pn_user: &str, pushnames: &HashMap<String, String
         .unwrap_or_else(|| format_pn(pn_user))
 }
 
+/// Whether `name` is a raw/fallback label for `jid` rather than a real contact
+/// name: the full JID, its bare user part, or the formatted number WhatsApp
+/// shows for a peer with no saved name. Used to stop a sync record that lacks
+/// a name (or carries only an id) from clobbering a known display name.
+pub(super) fn is_fallback_name(name: &str, jid: &Jid) -> bool {
+    let bare = jid.user_base();
+    name == jid.to_non_ad_string() || name == bare || name == format_pn(bare)
+}
+
 /// Resolve the display name for a conversation from a history-sync record.
 ///
 /// For groups the subject (`conversation.name`) is authoritative. For one-to-one
@@ -164,9 +173,10 @@ pub(super) fn name_from_lid_pn(pn_user: &str, pushnames: &HashMap<String, String
 /// the push-name cache, a usync-learned name (username or verified business
 /// name), the formatted phone number and a bare JID as fallbacks.
 ///
-/// Chats may be keyed by LID (`...@lid`); the thread's `pn_jid` (when present) is used as the
-/// push-name / usync lookup key so a LID-keyed chat still resolves to the
-/// contact's saved name.
+/// Chats may be keyed by LID (`...@lid`); the thread's `pn_jid` (when present)
+/// is used as the push-name / usync lookup key so a LID-keyed chat still
+/// resolves to the contact's saved name. When the sync omits `pn_jid`, the
+/// locally learned LID↔PN mapping (`lid_pn`) supplies the phone key instead.
 ///
 /// The returned `bool` flags verified-business peers so the TUI can render a check mark.
 pub(super) fn resolve_conversation_name(
@@ -174,8 +184,11 @@ pub(super) fn resolve_conversation_name(
     pushnames: &HashMap<String, String>,
     usync_names: &HashMap<String, String>,
     usync_verified: &HashSet<String>,
+    lid_pn: &HashMap<String, String>,
 ) -> (String, bool) {
-    if let Ok(jid) = Jid::from_str(&conv.id)
+    let conv_jid = Jid::from_str(&conv.id).ok();
+
+    if let Some(jid) = conv_jid.as_ref()
         && jid.is_group()
     {
         debug!("{jid} is a group named '{:?}' ", conv.name);
@@ -188,11 +201,21 @@ pub(super) fn resolve_conversation_name(
         );
     }
 
-    // The peer's phone number when the thread is keyed by LID.
+    // The peer's phone number when the thread is keyed by LID: prefer the
+    // sync record's `pn_jid`, falling back to the locally learned LID↔PN map
+    // when the sync omits it.
     let pn_key = conv
         .pn_jid
-        .clone()
-        .filter(|j| !j.trim().is_empty())
+        .as_deref()
+        .and_then(|raw| Jid::from_str(raw).ok())
+        .map(|jid| jid.to_non_ad_string())
+        .or_else(|| {
+            conv_jid
+                .as_ref()
+                .filter(|jid| jid.is_lid())
+                .and_then(|jid| lid_pn.get(jid.user_base()))
+                .map(|pn_user| Jid::pn(pn_user).to_non_ad_string())
+        })
         .unwrap_or_else(|| conv.id.clone());
 
     if let Some(name) = conv
@@ -218,10 +241,10 @@ pub(super) fn resolve_conversation_name(
         return (format_pn(jid.user_base()), false);
     }
 
-    if let Ok(jid) = Jid::from_str(&conv.id) {
-        let bare = jid.user_base().to_string();
+    if let Some(jid) = conv_jid.as_ref() {
+        let bare = jid.user_base();
         if !bare.is_empty() {
-            return (bare, false);
+            return (bare.to_string(), false);
         }
     }
 

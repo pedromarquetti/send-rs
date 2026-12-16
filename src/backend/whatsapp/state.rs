@@ -1,6 +1,6 @@
 use crate::backend::{BackendError, Chat, ChatId, Message, MessageId, Text};
 
-use super::convert::{resolve_conversation_name, resolve_sender_name};
+use super::convert::{is_fallback_name, resolve_conversation_name, resolve_sender_name};
 use super::ids::{fold_lid_key, is_self_chat};
 use super::media::MediaRef;
 use super::sync::should_skip_conversation;
@@ -149,8 +149,19 @@ impl WhatsAppState {
         // `file::read_to_string` tightens the cache to owner-only as it opens
         // it (it holds message history), so no separate repair step is needed.
         match crate::file::read_to_string(Path::new(cache_path)) {
-            Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
-            Err(_) => Self::default(),
+            Ok(raw) => match serde_json::from_str(&raw) {
+                Ok(state) => state,
+                Err(e) => {
+                    warn!("Failed to parse WA cache {cache_path}: {e}; starting fresh");
+                    Self::default()
+                }
+            },
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    warn!("Failed to read WA cache {cache_path}: {e}; starting fresh");
+                }
+                Self::default()
+            }
         }
     }
 
@@ -315,6 +326,12 @@ impl WhatsAppState {
             .get(&chat_key)
             .and_then(|msgs| msgs.iter().find(|m| m.message_id == *reply_to))
             .ok_or_else(|| {
+                debug!(
+                    chat = ?chat,
+                    chat_key = ?chat_key,
+                    reply_to = %reply_to,
+                    "WA reply_context_info target missing from chat history"
+                );
                 BackendError::Other(format!(
                     "WhatsApp: replied message {reply_to} is not in this chat's history"
                 ))
@@ -324,6 +341,36 @@ impl WhatsAppState {
             ChatId::WhatsApp(raw) => Jid::from_str(raw).is_ok_and(|j| j.is_group()),
             _ => false,
         };
+
+        let raw_quoted = self.raw_messages.get(&**reply_to);
+        debug!(
+            chat = ?chat,
+            chat_key = ?chat_key,
+            is_group,
+            reply_to = %reply_to,
+            target_message_id = %target.message_id,
+            target_chat_id = ?target.chat_id,
+            target_sender = %target.sender,
+            target_author_id = ?target.author_id,
+            target_from_me = target.from_me,
+            target_reply_to_id = ?target.reply_to_id,
+            raw_quoted_present = raw_quoted.is_some(),
+            own_lid = ?self.own_lid,
+            own_pn = ?self.own_pn,
+            "WA reply_context_info resolved target"
+        );
+        if let Some(raw) = raw_quoted {
+            let raw_ctx = raw.context_info();
+            debug!(
+                reply_to = %reply_to,
+                raw_mentioned_jid = ?raw_ctx.map(|c| c.mentioned_jid.clone()).unwrap_or_default(),
+                raw_group_mentions = ?raw_ctx.map(|c| c.group_mentions.clone()).unwrap_or_default(),
+                raw_context_stanza_id = ?raw_ctx.and_then(|c| c.stanza_id.as_deref()),
+                raw_context_participant = ?raw_ctx.and_then(|c| c.participant.as_deref()),
+                raw_context_remote_jid = ?raw_ctx.and_then(|c| c.remote_jid.as_deref()),
+                "WA reply_context_info raw quoted message"
+            );
+        }
 
         let participant = if is_group {
             let author = match (&target.author_id, target.from_me) {
@@ -356,6 +403,19 @@ impl WhatsAppState {
             .get(&**reply_to)
             .map(|m| MessageField::from_box(m.prepare_for_quote()))
             .unwrap_or_default();
+        debug!(
+            chat = ?chat,
+            chat_key = ?chat_key,
+            is_group,
+            reply_to = %reply_to,
+            stanza_id = ?context.stanza_id,
+            participant = ?context.participant,
+            remote_jid = ?context.remote_jid,
+            mentioned_jid = ?context.mentioned_jid,
+            group_mentions = ?context.group_mentions,
+            quoted_message_present = context.quoted_message.is_set(),
+            "WA reply_context_info built context"
+        );
         Ok(context)
     }
 
@@ -501,11 +561,118 @@ impl WhatsAppState {
         true
     }
 
+    /// Store a live message's non-empty push name under its author JID (and
+    /// the author's phone-number twin when a LID↔PN mapping is known). A newly
+    /// learned name also heals a 1:1 chat row still showing a fallback label
+    /// and re-resolves stored message senders. Returns true when the cache
+    /// changed.
+    pub(super) fn learn_push_name(&mut self, sender: &Jid, name: &str, chat: &ChatId) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            return false;
+        }
+
+        let mut changed = false;
+        let sender_key = sender.to_non_ad_string();
+        if self.pushnames.get(&sender_key).map(String::as_str) != Some(name) {
+            self.pushnames.insert(sender_key, name.to_string());
+            changed = true;
+        }
+
+        if sender.is_lid()
+            && let Some(pn_user) = self.lid_pn.get(sender.user_base()).cloned()
+        {
+            let pn_key = Jid::pn(&pn_user).to_non_ad_string();
+            if self.pushnames.get(&pn_key).map(String::as_str) != Some(name) {
+                self.pushnames.insert(pn_key, name.to_string());
+                changed = true;
+            }
+        }
+
+        if !changed {
+            debug!("WA push name for {sender} unchanged: {name:?}");
+            return false;
+        }
+        debug!("WA learned push name for {sender}: {name:?}");
+
+        let peer_jid = match chat {
+            ChatId::WhatsApp(raw) => Jid::from_str(raw).ok(),
+            _ => None,
+        };
+        let is_group_chat = peer_jid.as_ref().is_some_and(|jid| jid.is_group());
+        let pn_fallback = peer_jid
+            .as_ref()
+            .filter(|jid| jid.is_lid())
+            .and_then(|jid| {
+                self.lid_pn
+                    .get(jid.user_base())
+                    .map(|pn| Jid::pn(pn).to_non_ad_string())
+            });
+        if !is_group_chat
+            && let Some(peer) = peer_jid
+            && let Some(row) = self.chats.iter_mut().find(|c| c.id == *chat)
+        {
+            let fallback = is_fallback_name(&row.contact_name, &peer)
+                || pn_fallback.as_deref().is_some_and(|pn_key| {
+                    Jid::from_str(pn_key).is_ok_and(|pn| is_fallback_name(&row.contact_name, &pn))
+                });
+            if fallback {
+                debug!("WA healed fallback chat name for {chat:?} -> {name:?}");
+                row.contact_name = name.to_string();
+            }
+        }
+
+        self.resolve_stale_senders();
+        true
+    }
+
+    /// Apply an authoritative group subject to the chat row, inserting the row
+    /// when the group is not in the list yet. Empty subjects are ignored.
+    /// Returns true when a row was created or renamed.
+    pub(super) fn set_group_subject(&mut self, chat: ChatId, subject: &str) -> bool {
+        let subject = subject.trim();
+        if subject.is_empty() {
+            return false;
+        }
+        match self.chats.iter_mut().find(|c| c.id == chat) {
+            Some(row) => {
+                if row.contact_name == subject {
+                    debug!("WA group subject unchanged for {chat:?}: {subject:?}");
+                    return false;
+                }
+                debug!(
+                    "WA group subject renamed {chat:?}: {:?} -> {subject:?}",
+                    row.contact_name
+                );
+                row.contact_name = subject.to_string();
+                true
+            }
+            None => {
+                debug!("WA group subject inserted group row {chat:?}: {subject:?}");
+                self.chats.push(Chat {
+                    id: chat,
+                    contact_name: subject.to_string(),
+                    ..Default::default()
+                });
+                true
+            }
+        }
+    }
+
     /// Insert or update the chat list entry for `chat` from a freshly normalized
     /// message, bumping recency timestamp and unread state. Used by the live
     /// `Event::Messages` path.
     pub(super) fn upsert_chat_from_message(&mut self, chat: ChatId, msg: &Message) {
         let last_message_ts = msg.timestamp;
+        // A group row must never borrow its sender's name ("You" for our own
+        // message, the creator's name for someone else's): until metadata
+        // resolves the real subject, key it by the raw group JID.
+        let group_fallback = match &chat {
+            ChatId::WhatsApp(raw) if Jid::from_str(raw).is_ok_and(|j| j.is_group()) => {
+                Some(raw.clone())
+            }
+            _ => None,
+        };
 
         match self.chats.iter_mut().find(|c| c.id == chat) {
             Some(c) => {
@@ -532,7 +699,10 @@ impl WhatsAppState {
                     msg.sender.clone()
                 };
 
-                let contact_name = if sender.is_empty() || sender == "Unknown" {
+                let contact_name = if let Some(group_name) = group_fallback {
+                    debug!("WA new group row {group_name:?} has no subject yet; using raw JID");
+                    group_name
+                } else if sender.is_empty() || sender == "Unknown" {
                     match &chat {
                         ChatId::WhatsApp(jid) => Jid::from_str(jid)
                             .map(|j| j.user_base().to_string())
@@ -574,6 +744,7 @@ impl WhatsAppState {
                     &self.pushnames,
                     &self.usync_names,
                     &self.usync_verified,
+                    &self.lid_pn,
                 )
             };
 
@@ -595,15 +766,21 @@ impl WhatsAppState {
         let exists = self.chats.iter().any(|c| c.id == chat);
         let name_for_log = contact_name.clone();
 
-        // Periodic syncs occasionally carry a group record whose `name` is the
-        // raw JID (empty subject on the primary). Never downgrade a known
-        // group title to its raw JID — keep the existing name until a record
-        // with the real subject arrives.
-        let is_raw_jid_name = contact_name == conv.id;
+        // Periodic syncs occasionally carry a conversation whose resolved name
+        // is just the raw id/number (no saved name or pushname available, e.g.
+        // a group with an empty subject or a LID thread before its mapping is
+        // known). Never downgrade a known display name to a raw/fallback label
+        // — keep the existing name until a record with a real name arrives.
+        let conv_jid = Jid::from_str(&conv.id).ok();
+        let is_fallback_name = |name: &str| match conv_jid.as_ref() {
+            Some(jid) => is_fallback_name(name, jid),
+            None => name == conv.id,
+        };
+        let new_is_fallback = is_fallback_name(&contact_name);
 
         match self.chats.iter_mut().find(|c| c.id == chat) {
             Some(c) => {
-                if !is_raw_jid_name {
+                if !new_is_fallback || is_fallback_name(&c.contact_name) {
                     c.contact_name = contact_name;
                     c.verified = verified;
                 }

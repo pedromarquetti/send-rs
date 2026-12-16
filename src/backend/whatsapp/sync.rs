@@ -2,7 +2,8 @@ use crate::backend::{BackendError, BackendEvent, Chat, ChatId, MediaKind, Messag
 use crate::helpers::{now, relative};
 
 use super::convert::{
-    format_pn, name_from_lid_pn, resolve_conversation_name, resolve_sender_name, to_senders_msg,
+    format_pn, is_fallback_name, name_from_lid_pn, resolve_conversation_name, resolve_sender_name,
+    to_senders_msg,
 };
 use super::ids::{canonical_chat_id, canonical_jid_chat_id, fold_lid_key, pn_chat_id};
 use super::media::wa_media_ref;
@@ -15,6 +16,7 @@ use tokio::sync::broadcast::Sender;
 use tracing::{debug, error, info, warn};
 use whatsapp_rust::Client;
 use whatsapp_rust::prelude::{Jid, MessageBuilderExt, MessageField, MessageInfo, Server, wa};
+use whatsapp_rust::wacore_binary::JidExt;
 use whatsapp_rust::waproto::whatsapp::HistorySync;
 use whatsapp_rust::waproto::whatsapp::Message as WaMessage;
 
@@ -367,6 +369,7 @@ pub(super) async fn handle_history_sync(
                 &state.pushnames,
                 &state.usync_names,
                 &state.usync_verified,
+                &state.lid_pn,
             )
             .0,
             conversation.messages.len(),
@@ -552,6 +555,113 @@ pub(super) async fn handle_history_sync(
     }
 }
 
+/// Query WhatsApp for a group's metadata and return its non-empty subject.
+/// Network failures are logged and treated as "no update yet".
+pub(super) async fn fetch_group_subject(client: &Arc<Client>, jid: &Jid) -> Option<String> {
+    debug!("WA fetching group metadata for {jid}");
+    match client.groups().fetch_metadata(jid).await {
+        Ok(metadata) => {
+            let subject = metadata
+                .subject
+                .map(|subject| subject.trim().to_string())
+                .filter(|subject| !subject.is_empty());
+            debug!("WA group metadata fetched for {jid}: subject={subject:?}");
+            subject
+        }
+        Err(e) => {
+            debug!("WA group metadata fetch failed for {jid}: {e}");
+            None
+        }
+    }
+}
+
+/// Apply a group subject to its chat row, inserting the row if needed, then
+/// persist the cache and republish the chat list when anything changed.
+pub(super) async fn apply_group_subject(
+    state: &SharedState,
+    cache_path: &Path,
+    tx: &Sender<BackendEvent>,
+    jid: &Jid,
+    subject: &str,
+) -> bool {
+    let chat = ChatId::jid_to_chat_id(&jid.to_non_ad_string());
+    let changed = state.write().await.set_group_subject(chat, subject);
+    if changed {
+        let st = state.read().await;
+        st.save_to(cache_path);
+        let snapshot = st.chats.clone();
+        drop(st);
+        let _ = tx.send(BackendEvent::ChatList(snapshot));
+        info!("WA group subject updated for {jid}");
+    }
+    changed
+}
+
+/// Refresh the cached subject of every group chat from WhatsApp metadata.
+/// Runs once per connection (and can heal rows previously stored with a
+/// fallback or sender-derived name when a live group notification was missed).
+pub(super) async fn refresh_group_names(
+    client: &Arc<Client>,
+    state: &SharedState,
+    cache_path: &Path,
+    tx: &Sender<BackendEvent>,
+    run_epoch: u64,
+) {
+    if state.read().await.run_epoch != run_epoch {
+        return;
+    }
+
+    let groups: Vec<Jid> = {
+        let st = state.read().await;
+        let mut seen = HashSet::new();
+        st.chats
+            .iter()
+            .filter_map(|chat| {
+                let ChatId::WhatsApp(raw) = &chat.id else {
+                    return None;
+                };
+                let jid = Jid::from_str(raw).ok()?;
+                (jid.is_group() && seen.insert(jid.to_non_ad_string())).then_some(jid)
+            })
+            .collect()
+    };
+    if groups.is_empty() {
+        return;
+    }
+
+    debug!("WA refreshing {} group name(s)", groups.len());
+    let mut changed = false;
+    for jid in groups {
+        if state.read().await.run_epoch != run_epoch {
+            debug!("WA group name refresh aborted: run epoch changed");
+            return;
+        }
+        let Some(subject) = fetch_group_subject(client, &jid).await else {
+            continue;
+        };
+        if state.read().await.run_epoch != run_epoch {
+            debug!("WA group name refresh aborted after fetch: run epoch changed");
+            return;
+        }
+        let chat = ChatId::jid_to_chat_id(&jid.to_non_ad_string());
+        if state.write().await.set_group_subject(chat, &subject) {
+            changed = true;
+        }
+    }
+
+    if changed {
+        let st = state.read().await;
+        if st.run_epoch != run_epoch {
+            return;
+        }
+        st.save_to(cache_path);
+        let snapshot = st.chats.clone();
+        drop(st);
+        let _ = tx.send(BackendEvent::ChatList(snapshot));
+        info!("WA group name refresh finished");
+    }
+}
+
 /// One round of usync enrichment for 1:1 chats that still show a bare number or
 /// LID (the phone declined to sync a name for them via pushnames). Runs a
 /// single `is_on_whatsapp` batch for every candidate, stores the learned name
@@ -575,7 +685,7 @@ pub(super) async fn enrich_chat_names(
         return;
     }
 
-    let candidates: Vec<Jid> = {
+    let candidates: Vec<(Jid, String)> = {
         let st = state.read().await;
         let own: Vec<String> = [client.pn(), client.lid()]
             .into_iter()
@@ -602,7 +712,7 @@ pub(super) async fn enrich_chat_names(
             {
                 continue;
             }
-            out.push(jid);
+            out.push((jid, chat.contact_name.clone()));
         }
         out
     };
@@ -618,15 +728,20 @@ pub(super) async fn enrich_chat_names(
         if state.read().await.run_epoch != run_epoch {
             return;
         }
-        match client.contacts().is_on_whatsapp(chunk).await {
+        let chunk_jids: Vec<Jid> = chunk.iter().map(|(jid, _)| jid.clone()).collect();
+        match client.contacts().is_on_whatsapp(&chunk_jids).await {
             Ok(results) => {
                 // Read the push-name cache once for the whole batch; the write
                 // lock is not held while awaiting the local LID→PN lookups below.
                 let pushnames = state.read().await.pushnames.clone();
+                let mut attempted: Vec<String> = Vec::new();
+                let mut answered: HashSet<String> = HashSet::new();
                 let mut applied: Vec<(String, String, bool, Option<String>)> = Vec::new();
 
                 for result in results {
                     let asked_key = result.jid.to_non_ad_string();
+                    answered.insert(asked_key.clone());
+                    attempted.push(asked_key.clone());
                     let pn_key = result.pn_jid.as_ref().map(|p| p.to_non_ad_string());
                     let mut name = result
                         .username
@@ -677,14 +792,51 @@ pub(super) async fn enrich_chat_names(
                     applied.push((asked_key, name, business, pn_key));
                 }
 
+                // Candidates the server omitted from its response (it returns
+                // an empty list for many LID peers) still have a local
+                // LID↔PN map and push-name cache. Resolve them here so a chat
+                // stuck on a raw id/number gets a real name without depending
+                // on a usync result that never comes.
+                let mut local_applied: Vec<(String, String)> = Vec::new();
+                for (jid, current_name) in chunk {
+                    let key = jid.to_non_ad_string();
+                    if !answered.contains(&key) {
+                        attempted.push(key.clone());
+                        if !is_fallback_name(current_name, jid) {
+                            continue;
+                        }
+                        let pn_user = if jid.is_lid() {
+                            match client.get_lid_pn_entry(jid).await {
+                                Ok(Some(entry)) => entry.phone_number.to_string(),
+                                Ok(None) => continue,
+                                Err(e) => {
+                                    warn!("WA LID→PN lookup failed for {key}: {e}");
+                                    continue;
+                                }
+                            }
+                        } else {
+                            jid.user_base().to_string()
+                        };
+                        let name = name_from_lid_pn(&pn_user, &pushnames);
+                        local_applied.push((key, name));
+                    }
+                }
+
                 let mut st = state.write().await;
 
                 if st.run_epoch != run_epoch {
                     return;
                 }
 
+                // Every JID we queried is recorded, including ones the server
+                // answered without a name and ones omitted from the response,
+                // so a contact without a username/business name is not
+                // re-queried on every history sync.
+                for key in attempted {
+                    st.usync_attempted.insert(key);
+                }
+
                 for (asked_key, name, business, pn_key) in applied {
-                    st.usync_attempted.insert(asked_key.clone());
                     let mut keys = vec![asked_key];
                     if let Some(pn_key) = pn_key {
                         keys.push(pn_key);
@@ -704,6 +856,20 @@ pub(super) async fn enrich_chat_names(
                             chat.contact_name = name.clone();
                             chat.verified = business;
                         }
+                    }
+                }
+
+                for (key, name) in local_applied {
+                    let Some(jid) = Jid::from_str(&key).ok() else {
+                        continue;
+                    };
+                    if let Some(chat) = st
+                        .chats
+                        .iter_mut()
+                        .find(|c| matches!(&c.id, ChatId::WhatsApp(raw) if raw == &key))
+                        && is_fallback_name(&chat.contact_name, &jid)
+                    {
+                        chat.contact_name = name;
                     }
                 }
                 updated = true;

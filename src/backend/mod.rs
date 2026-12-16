@@ -139,6 +139,16 @@ impl ChatId {
     }
 }
 
+impl Display for ChatId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self {
+            Self::Myself => f.write_str("Myself"),
+            Self::Telegram(id) => f.write_str(&format!("{id}")),
+            Self::WhatsApp(id) => f.write_str(id),
+        }
+    }
+}
+
 impl Serialize for ChatId {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&match self {

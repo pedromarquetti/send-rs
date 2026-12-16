@@ -383,9 +383,13 @@ impl ChatState {
             .map(|chat| chat.contact_name.as_str())
             .filter(|name| !name.is_empty() && *name != "Unknown" && *name != "You");
 
+        // A new group chat's sender is a participant (or "You"), never the
+        // group title; wait for the provider's metadata-backed name instead.
+        let is_group = matches!(id, ChatId::WhatsApp(raw) if raw.ends_with("@g.us"));
+
         match existing_name {
             Some(name) => name.to_string(),
-            None if sender != "Unknown" => sender.to_string(),
+            None if !is_group && sender != "Unknown" => sender.to_string(),
             None => String::new(),
         }
     }
@@ -1033,6 +1037,18 @@ mod tests {
             state.display_name_for(&ChatId::Telegram(1), "Bob"),
             "Bob",
             "an unlisted chat borrows the sender's name until the backend sends the real title"
+        );
+    }
+
+    #[test]
+    fn display_name_never_borrows_sender_for_a_new_group() {
+        let state = ChatState::default();
+        let group = ChatId::WhatsApp("15550000001-111222333@g.us".into());
+
+        assert_eq!(
+            state.display_name_for(&group, "Bob"),
+            "",
+            "a group's sender is a participant, never its title"
         );
     }
 

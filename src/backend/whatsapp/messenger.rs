@@ -27,7 +27,7 @@ use tracing::{debug, error, info, warn};
 use whatsapp_rust::Client;
 use whatsapp_rust::UploadOptions;
 use whatsapp_rust::download::{DownloadLimits, DownloadParams};
-use whatsapp_rust::prelude::{Bot, EventDelivery, Jid, SqliteStore};
+use whatsapp_rust::prelude::{Bot, EventDelivery, Jid, MessageExt, SqliteStore};
 use whatsapp_rust::wacore::download::MediaType;
 use whatsapp_rust::wacore::store::DevicePropsOverride;
 use whatsapp_rust::wacore_binary::JidExt;
@@ -661,6 +661,14 @@ impl Messenger for WhatsAppMessenger {
         let jid = Jid::from_str(jid_str)
             .map_err(|e| BackendError::Other(format!("WhatsApp: invalid chat jid: {e}")))?;
 
+        debug!(
+            chat = %jid_str,
+            parsed_chat = %jid,
+            is_group = jid.is_group(),
+            reply_to = ?reply_to,
+            "WA send start"
+        );
+
         // Resolve the reply context once, before any upload: both arms embed
         // this same `ContextInfo`, so attribution (quoted author / group
         // participant) can never diverge between message kinds, and an
@@ -674,6 +682,20 @@ impl Messenger for WhatsAppMessenger {
             }
             None => None,
         };
+        if let Some(ctx) = reply_ctx.as_ref() {
+            debug!(
+                chat = %jid,
+                is_group = jid.is_group(),
+                reply_to = ?reply_to,
+                stanza_id = ?ctx.stanza_id,
+                participant = ?ctx.participant,
+                remote_jid = ?ctx.remote_jid,
+                mentioned_jid = ?ctx.mentioned_jid,
+                group_mentions = ?ctx.group_mentions,
+                quoted_message_present = ctx.quoted_message.is_set(),
+                "WA send resolved reply context"
+            );
+        }
 
         let client = self.current_client();
 
@@ -742,6 +764,30 @@ impl Messenger for WhatsAppMessenger {
             }
         };
 
+        let outgoing_ctx = message.context_info();
+        let outgoing_quoted_ctx = outgoing_ctx
+            .and_then(|ctx| ctx.quoted_message.as_option())
+            .and_then(|quoted| quoted.context_info());
+        debug!(
+            chat = %jid,
+            is_group = jid.is_group(),
+            reply_to = ?reply_to,
+            has_context = outgoing_ctx.is_some(),
+            stanza_id = ?outgoing_ctx.and_then(|ctx| ctx.stanza_id.as_deref()),
+            participant = ?outgoing_ctx.and_then(|ctx| ctx.participant.as_deref()),
+            remote_jid = ?outgoing_ctx.and_then(|ctx| ctx.remote_jid.as_deref()),
+            mentioned_jid = ?outgoing_ctx.map(|ctx| ctx.mentioned_jid.clone()).unwrap_or_default(),
+            group_mentions = ?outgoing_ctx.map(|ctx| ctx.group_mentions.clone()).unwrap_or_default(),
+            quoted_message_present = outgoing_ctx
+                .is_some_and(|ctx| ctx.quoted_message.is_set()),
+            quoted_ctx_stanza_id = ?outgoing_quoted_ctx.and_then(|ctx| ctx.stanza_id.as_deref()),
+            quoted_ctx_participant = ?outgoing_quoted_ctx.and_then(|ctx| ctx.participant.as_deref()),
+            quoted_ctx_mentioned_jid = ?outgoing_quoted_ctx
+                .map(|ctx| ctx.mentioned_jid.clone())
+                .unwrap_or_default(),
+            "WA send built outgoing message"
+        );
+
         // BUG: Peers from Whatsapp groups are still receiving notifications as if i
         // replied to them, even though i did not.
         // Apparently iPhone users are getting notified only? need to manually test
@@ -751,6 +797,19 @@ impl Messenger for WhatsAppMessenger {
             .map_err(BackendError::from)?;
 
         let sent_id = result.message_id.to_string();
+        let sent_ctx = result.message.context_info();
+        debug!(
+            to = %result.to,
+            message_id = %sent_id,
+            sent_stanza_id = ?sent_ctx.and_then(|ctx| ctx.stanza_id.as_deref()),
+            sent_participant = ?sent_ctx.and_then(|ctx| ctx.participant.as_deref()),
+            sent_remote_jid = ?sent_ctx.and_then(|ctx| ctx.remote_jid.as_deref()),
+            sent_mentioned_jid = ?sent_ctx.map(|ctx| ctx.mentioned_jid.clone()).unwrap_or_default(),
+            sent_group_mentions = ?sent_ctx.map(|ctx| ctx.group_mentions.clone()).unwrap_or_default(),
+            sent_quoted_message_present = sent_ctx
+                .is_some_and(|ctx| ctx.quoted_message.is_set()),
+            "WA send ack context"
+        );
         debug!(to = %result.to,
             message_id = %sent_id,
             fanout = ?result.recipient_fanout,

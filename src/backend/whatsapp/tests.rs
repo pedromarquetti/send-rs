@@ -183,6 +183,7 @@ fn lid_conversation_resolves_name_via_pn_jid() {
     );
     let empty = HashMap::new();
     let no_verified = HashSet::new();
+    let no_lid_pn = HashMap::new();
 
     // LID-keyed thread; the contact name must come from the PN pushname.
     let lid = build(|value: &mut wa::Conversation| {
@@ -190,7 +191,7 @@ fn lid_conversation_resolves_name_via_pn_jid() {
         value.pn_jid = Some("15550000001@s.whatsapp.net".to_string());
     });
     assert_eq!(
-        resolve_conversation_name(&lid, &pushnames, &empty, &no_verified),
+        resolve_conversation_name(&lid, &pushnames, &empty, &no_verified, &no_lid_pn),
         ("Alice".to_string(), false),
         "LID chat resolves through pn_jid"
     );
@@ -200,7 +201,7 @@ fn lid_conversation_resolves_name_via_pn_jid() {
         value.id = "15550000001@s.whatsapp.net".to_string();
     });
     assert_eq!(
-        resolve_conversation_name(&pn_chat, &pushnames, &empty, &no_verified),
+        resolve_conversation_name(&pn_chat, &pushnames, &empty, &no_verified, &no_lid_pn),
         ("Alice".to_string(), false)
     );
 
@@ -215,7 +216,7 @@ fn lid_conversation_resolves_name_via_pn_jid() {
         value.id = "15550000004@lid".to_string();
     });
     assert_eq!(
-        resolve_conversation_name(&lid_learned, &pushnames, &usync, &no_verified),
+        resolve_conversation_name(&lid_learned, &pushnames, &usync, &no_verified, &no_lid_pn),
         ("+15 55 0000-0004".to_string(), false)
     );
 
@@ -231,7 +232,7 @@ fn lid_conversation_resolves_name_via_pn_jid() {
         value.pn_jid = Some("15550000003@s.whatsapp.net".to_string());
     });
     assert_eq!(
-        resolve_conversation_name(&biz, &pushnames, &usync, &verified),
+        resolve_conversation_name(&biz, &pushnames, &usync, &verified, &no_lid_pn),
         ("ACME Bots".to_string(), true),
         "usync entry found via pn_jid overrides the raw LID"
     );
@@ -242,8 +243,39 @@ fn lid_conversation_resolves_name_via_pn_jid() {
         value.id = "255202829570287@lid".to_string();
     });
     assert_eq!(
-        resolve_conversation_name(&bare, &pushnames, &empty, &no_verified),
+        resolve_conversation_name(&bare, &pushnames, &empty, &no_verified, &no_lid_pn),
         ("255202829570287".to_string(), false)
+    );
+}
+
+#[test]
+fn lid_conversation_resolves_name_via_local_lid_pn_mapping() {
+    let mut pushnames = HashMap::new();
+    pushnames.insert(
+        "15550000001@s.whatsapp.net".to_string(),
+        "Alice".to_string(),
+    );
+    let empty = HashMap::new();
+    let no_verified = HashSet::new();
+    let mut lid_pn = HashMap::new();
+    lid_pn.insert("255202829570287".to_string(), "15550000001".to_string());
+
+    // LID thread whose sync record omitted `pn_jid`: the locally learned
+    // LID↔PN map still yields the phone-keyed pushname.
+    let conv = build(|value: &mut wa::Conversation| {
+        value.id = "255202829570287@lid".to_string();
+    });
+    assert_eq!(
+        resolve_conversation_name(&conv, &pushnames, &empty, &no_verified, &lid_pn),
+        ("Alice".to_string(), false),
+        "local lid_pn mapping resolves the LID chat to its pushname"
+    );
+
+    // Without a cached pushname the mapped PN still avoids the bare LID.
+    let no_push = HashMap::new();
+    assert_eq!(
+        resolve_conversation_name(&conv, &no_push, &empty, &no_verified, &lid_pn),
+        ("+15 55 000-0001".to_string(), false)
     );
 }
 
@@ -318,6 +350,37 @@ fn upsert_keeps_known_group_title_when_sync_carries_raw_jid() {
     });
     st.upsert_conversation(&fresh, ChatId::jid_to_chat_id(new_group));
     assert_eq!(st.chats[1].contact_name, new_group);
+}
+
+#[test]
+fn upsert_keeps_known_name_when_sync_falls_back_to_bare_user() {
+    let mut st = WhatsAppState::default();
+    st.pushnames.insert(
+        "15550000001@s.whatsapp.net".to_string(),
+        "Alice".to_string(),
+    );
+    let lid = "255202829570287@lid";
+    let chat_id = ChatId::jid_to_chat_id(lid);
+
+    // First sync knows the PN, so the LID chat resolves to the pushname.
+    let named = build(|value: &mut wa::Conversation| {
+        value.id = lid.to_string();
+        value.pn_jid = Some("15550000001@s.whatsapp.net".to_string());
+    });
+    st.upsert_conversation(&named, chat_id.clone());
+    assert_eq!(st.chats[0].contact_name, "Alice");
+
+    // A later sync omits pn_jid and this state has no local LID↔PN mapping,
+    // so resolution falls back to the bare LID user. That must not clobber
+    // the known contact name.
+    let bare = build(|value: &mut wa::Conversation| {
+        value.id = lid.to_string();
+    });
+    st.upsert_conversation(&bare, chat_id.clone());
+    assert_eq!(
+        st.chats[0].contact_name, "Alice",
+        "a bare-user fallback must not downgrade a known contact name"
+    );
 }
 
 #[test]
@@ -2561,6 +2624,90 @@ fn own_sent_audio_keeps_a_persistable_media_ref() {
             })
         ),
         "own-sent clip must stay resolvable after a restart"
+    );
+}
+
+#[test]
+fn upsert_chat_from_message_does_not_name_group_after_sender() {
+    let group = "15550000001-111222333@g.us";
+    let chat = ChatId::jid_to_chat_id(group);
+
+    let mut own = build_msg("g-own", "hello", &chat, true);
+    own.sender = "You".into();
+    let mut state = WhatsAppState::default();
+    state.upsert_chat_from_message(chat.clone(), &own);
+    assert_eq!(
+        state.chats[0].contact_name, group,
+        "a group row must not be named after our own sender label"
+    );
+
+    let mut peer = build_msg("g-peer", "hi", &chat, false);
+    peer.sender = "Creator".into();
+    let mut state = WhatsAppState::default();
+    state.upsert_chat_from_message(chat.clone(), &peer);
+    assert_eq!(
+        state.chats[0].contact_name, group,
+        "a group row must not be named after another member"
+    );
+}
+
+#[test]
+fn set_group_subject_renames_and_inserts_group_rows() {
+    let group = "15550000001-111222333@g.us";
+    let chat = ChatId::jid_to_chat_id(group);
+    let mut state = WhatsAppState::default();
+
+    assert!(state.set_group_subject(chat.clone(), "Test Group"));
+    assert_eq!(state.chats.len(), 1);
+    assert_eq!(state.chats[0].contact_name, "Test Group");
+
+    state.chats[0].contact_name = "You".into();
+    assert!(state.set_group_subject(chat.clone(), "Renamed Group"));
+    assert_eq!(state.chats[0].contact_name, "Renamed Group");
+    assert!(
+        !state.set_group_subject(chat, "Renamed Group"),
+        "an unchanged subject is a no-op"
+    );
+
+    let other = ChatId::jid_to_chat_id("111222333444@g.us");
+    assert!(!state.set_group_subject(other, "   "));
+    assert_eq!(state.chats.len(), 1);
+}
+
+#[test]
+fn learn_push_name_persists_and_heals_fallback_chat() {
+    let peer = pn("15550000003");
+    let chat = ChatId::jid_to_chat_id("15550000003@s.whatsapp.net");
+    let mut state = WhatsAppState::default();
+    state.chats.push(Chat {
+        id: chat.clone(),
+        contact_name: format_pn("15550000003"),
+        ..Default::default()
+    });
+
+    assert!(state.learn_push_name(&peer, "Alice", &chat));
+    assert_eq!(
+        state
+            .pushnames
+            .get("15550000003@s.whatsapp.net")
+            .map(String::as_str),
+        Some("Alice")
+    );
+    assert_eq!(state.chats[0].contact_name, "Alice");
+
+    let group = ChatId::jid_to_chat_id("15550000001-111222333@g.us");
+    let mut group_state = WhatsAppState {
+        chats: vec![Chat {
+            id: group.clone(),
+            contact_name: "Test Group".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(group_state.learn_push_name(&peer, "Alice Renamed", &group));
+    assert_eq!(
+        group_state.chats[0].contact_name, "Test Group",
+        "a group member's push name must not rename the group row"
     );
 }
 

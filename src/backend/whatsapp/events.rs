@@ -1,22 +1,25 @@
 use crate::backend::{BackendError, BackendEvent, ChatId, MessageId};
 
-use super::convert::to_senders_msg;
+use super::convert::{is_fallback_name, to_senders_msg};
 use super::ids::{canonical_chat_id, canonical_jid_chat_id, own_chat_id};
 use super::media::wa_media_ref;
 use super::messenger::WhatsAppMessenger;
 use super::state::SharedState;
 use super::sync::{
-    enrich_chat_names, find_peer_chat, handle_history_sync, learn_lid_pn, presence_keys,
-    presence_label, remove_chat,
+    apply_group_subject, enrich_chat_names, fetch_group_subject, find_peer_chat,
+    handle_history_sync, learn_lid_pn, presence_keys, presence_label, refresh_group_names,
+    remove_chat,
 };
 use std::path::Path;
+use std::str::FromStr;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tokio::sync::broadcast::Sender;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use whatsapp_rust::Client;
-use whatsapp_rust::prelude::{Event, Server};
+use whatsapp_rust::prelude::{Event, Jid, Server};
+use whatsapp_rust::wacore::stanza::groups::GroupNotificationAction;
 use whatsapp_rust::wacore::types::message::EditAttribute;
 use whatsapp_rust::wacore_binary::JidExt;
 
@@ -27,6 +30,38 @@ async fn track_enrich(state: &SharedState, handle: JoinHandle<()>) {
     let mut st = state.write().await;
     st.enrich_tasks.retain(|h| !h.is_finished());
     st.enrich_tasks.push(handle);
+}
+
+/// Spawn a tracked background metadata fetch for a group whose subject is
+/// missing or currently a fallback label.
+async fn spawn_group_subject_fetch(
+    client: &Arc<Client>,
+    state: &SharedState,
+    tx: &Sender<BackendEvent>,
+    cache_path: &Path,
+    jid: Jid,
+) {
+    let client = client.clone();
+    let task_state = state.clone();
+    let tx = tx.clone();
+    let cache_path = cache_path.to_path_buf();
+    let run_epoch = state.read().await.run_epoch;
+    debug!("WA spawning group subject fetch jid={jid}");
+    let handle = tokio::spawn(async move {
+        if task_state.read().await.run_epoch != run_epoch {
+            debug!("WA group subject fetch dropped for {jid}: run epoch changed");
+            return;
+        }
+        let Some(subject) = fetch_group_subject(&client, &jid).await else {
+            return;
+        };
+        if task_state.read().await.run_epoch != run_epoch {
+            debug!("WA group subject fetch dropped for {jid}: run epoch changed after fetch");
+            return;
+        }
+        apply_group_subject(&task_state, &cache_path, &tx, &jid, &subject).await;
+    });
+    track_enrich(state, handle).await;
 }
 
 impl WhatsAppMessenger {
@@ -48,9 +83,17 @@ impl WhatsAppMessenger {
         let cache_path = cache_path.to_path_buf();
 
         let handle = tokio::spawn(async move {
-            // Backfill names for chats already cached (or seeded from the TUI)
-            // right away; this also republishes the list so stale names get
-            // replaced without waiting for a sync.
+            // Heal group rows from authoritative metadata first (a hot reload
+            // can miss a group-create notification and leave a group named
+            // after its sender), then backfill 1:1 names.
+            refresh_group_names(
+                &client,
+                &enrich_state,
+                &cache_path,
+                &tx_for_enrich,
+                run_epoch,
+            )
+            .await;
             enrich_chat_names(
                 &client,
                 &enrich_state,
@@ -187,52 +230,60 @@ impl WhatsAppMessenger {
                         learn_lid_pn(client, &inbound.info.source.sender, state).await;
                     }
 
-                    let mut state = state.write().await;
+                    let mut guard = state.write().await;
+
+                    if !inbound.info.source.is_from_me {
+                        guard.learn_push_name(
+                            &inbound.info.source.sender,
+                            &inbound.info.push_name,
+                            &chat,
+                        );
+                    }
 
                     // A WhatsApp edit re-sends the ORIGINAL stanza id with an
                     // edit payload: update the stored message instead of
                     // treating it as a new or duplicate message. The batch-level
                     // save below persists the change.
                     if inbound.info.edit == EditAttribute::MessageEdit {
-                        let updated = state
+                        let updated = guard
                             .apply_message_edit(&chat, &inbound.info, &inbound.message)
                             .map(BackendEvent::MessageUpdated);
-                        drop(state);
+                        drop(guard);
                         if let Some(ev) = updated {
                             let _ = tx.send(ev);
                         }
                         continue;
                     }
 
-                    let msg = to_senders_msg(chat.clone(), &inbound.info, &inbound.message, &state);
+                    let msg = to_senders_msg(chat.clone(), &inbound.info, &inbound.message, &guard);
 
                     if msg.text.is_empty() && msg.media.is_none() {
-                        drop(state);
+                        drop(guard);
                         continue;
                     }
 
                     let stanza_id = inbound.info.id.to_string();
 
-                    state
+                    guard
                         .by_stanza_id
                         .insert(stanza_id.clone(), (chat.clone(), msg.message_id.clone()));
 
                     if let Some(media_ref) = wa_media_ref(&inbound.message) {
-                        state.media_refs.insert(stanza_id.clone(), media_ref);
+                        guard.media_refs.insert(stanza_id.clone(), media_ref);
                     }
 
                     // Keep the raw proto so a later reply can quote this
                     // message's content; attribution itself comes from history.
-                    state.remember_raw(&stanza_id, inbound.message.as_ref().clone());
+                    guard.remember_raw(&stanza_id, inbound.message.as_ref().clone());
 
-                    let is_dup = state
+                    let is_dup = guard
                         .history
                         .get(&chat)
                         .map(|h| h.iter().any(|m| m.message_id == msg.message_id))
                         .unwrap_or(false);
 
                     if !is_dup {
-                        state
+                        guard
                             .history
                             .entry(chat.clone())
                             .or_default()
@@ -242,14 +293,39 @@ impl WhatsAppMessenger {
                     // This message may be the base an earlier edit was
                     // waiting for (an edit that overtook it), so replay
                     // whatever is now resolvable while the lock is held.
-                    let deferred = state.apply_deferred_edits(&chat);
-                    state.upsert_chat_from_message(chat.clone(), &msg);
+                    let deferred = guard.apply_deferred_edits(&chat);
 
-                    drop(state);
+                    // A group row created by a live message has no subject yet
+                    // (and must not take its sender's name); fetch metadata for
+                    // it once the lock is released.
+                    let group_for_fetch = match &chat {
+                        ChatId::WhatsApp(raw) => Jid::from_str(raw)
+                            .ok()
+                            .filter(|jid| jid.is_group())
+                            .filter(|jid| {
+                                guard
+                                    .chats
+                                    .iter()
+                                    .find(|c| c.id == chat)
+                                    .is_none_or(|c| is_fallback_name(&c.contact_name, jid))
+                            }),
+                        _ => None,
+                    };
+
+                    guard.upsert_chat_from_message(chat.clone(), &msg);
+
+                    drop(guard);
                     let _ = tx.send(BackendEvent::MessageReceived(msg));
 
                     for updated in deferred {
                         let _ = tx.send(BackendEvent::MessageUpdated(updated));
+                    }
+
+                    if let Some(jid) = group_for_fetch {
+                        debug!(
+                            "WA group message for {jid} has no real subject; scheduling metadata fetch"
+                        );
+                        spawn_group_subject_fetch(client, state, tx, cache_path, jid).await;
                     }
                 }
                 state.read().await.save_to(cache_path);
@@ -298,6 +374,51 @@ impl WhatsAppMessenger {
                             hs.sync_type(),
                             hs.compressed_bytes().len(),
                         );
+                    }
+                }
+            }
+            Event::GroupUpdate(update) => {
+                let group_jid = update.group_jid.clone();
+                debug!(
+                    "WA GroupUpdate jid={group_jid} action={:?} participant={:?}",
+                    update.action, update.participant
+                );
+                if !group_jid.is_group() {
+                    debug!("WA ignoring non-group GroupUpdate for {group_jid}");
+                } else {
+                    let subject = match update.action.as_ref() {
+                        GroupNotificationAction::Subject { subject, .. } => {
+                            let subject = subject.trim().to_string();
+                            (!subject.is_empty()).then_some(subject)
+                        }
+                        _ => None,
+                    };
+                    if let Some(subject) = subject {
+                        debug!("WA GroupUpdate carries subject directly jid={group_jid}");
+                        apply_group_subject(state, cache_path, tx, &group_jid, &subject).await;
+                    } else {
+                        let group_key = ChatId::jid_to_chat_id(&group_jid.to_non_ad_string());
+                        let stored = {
+                            let st = state.read().await;
+                            st.chats
+                                .iter()
+                                .find(|c| c.id == group_key)
+                                .map(|c| c.contact_name.clone())
+                        };
+                        let needs_fetch = matches!(
+                            update.action.as_ref(),
+                            GroupNotificationAction::Create { .. }
+                                | GroupNotificationAction::Add { .. }
+                        ) || stored
+                            .as_deref()
+                            .is_none_or(|name| is_fallback_name(name, &group_jid));
+                        debug!(
+                            "WA GroupUpdate group={group_key:?} stored_name={stored:?} needs_fetch={needs_fetch}"
+                        );
+                        if needs_fetch {
+                            spawn_group_subject_fetch(client, state, tx, cache_path, group_jid)
+                                .await;
+                        }
                     }
                 }
             }
