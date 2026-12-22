@@ -768,6 +768,8 @@ fn spawn_terminal_reader(tx: mpsc::UnboundedSender<UiEvent>, record_key: KeyEven
     });
 }
 
+type OpenTargetFn = Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>;
+
 struct App {
     state: AppState,
     picker: Picker,
@@ -788,7 +790,7 @@ struct App {
     tx: mpsc::UnboundedSender<UiEvent>,
     /// OS opener used for links, plain-text targets and downloaded media.
     /// Injectable so tests never launch real applications.
-    open_target: Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>,
+    open_target: OpenTargetFn,
     /// Root folder for media downloads opened from messages.
     download_root: PathBuf,
     chat_load_task: Option<tokio::task::JoinHandle<()>>,
@@ -4436,7 +4438,7 @@ mod tests {
             "a completed sequence must clear the prefix"
         );
         match app.state.pop_up.as_ref().map(|p| &p.popup_type) {
-            Some(PopupKind::Info(text)) => assert_eq!(text, "Copied to clipboard!"),
+            Some(PopupKind::Info(text)) => assert_eq!(text, "Copied 'first' to clipboard!"),
             // Headless runs expose no clipboard provider; the error popup still
             // proves the copy action ran.
             Some(PopupKind::Error(_)) => {}
@@ -4493,7 +4495,7 @@ mod tests {
 
         match app.state.pop_up.as_ref().map(|p| &p.popup_type) {
             Some(PopupKind::Info(text)) => {
-                assert_eq!(text, "Copied to clipboard!");
+                assert_eq!(text, "Copied 'bold and italic and gone' to clipboard!");
                 let mut clipboard =
                     arboard::Clipboard::new().expect("clipboard provider already worked");
                 assert_eq!(

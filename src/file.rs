@@ -78,9 +78,7 @@ pub(crate) fn download_part_path(dest: &Path) -> PathBuf {
 /// the rename fails so a failed attempt cannot leave a stale `.part` behind.
 pub(crate) fn commit_download(part: &Path, dest: &Path) -> io::Result<()> {
     if let Err(e) = std::fs::rename(part, dest) {
-        if let Err(err) = std::fs::remove_file(part) {
-            return Err(err);
-        }
+        std::fs::remove_file(part)?;
         return Err(e);
     }
     Ok(())
