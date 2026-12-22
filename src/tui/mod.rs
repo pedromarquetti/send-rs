@@ -31,6 +31,7 @@ use crate::tui::chat::chat_widget::ChatWidget;
 use crate::tui::image::{ImageWidgetState, VideoWidgetState};
 use crate::tui::loading::{LoadingArea, LoadingWidget};
 use crate::tui::paste::PasteInput;
+use std::path::{Path, PathBuf};
 // Re-exported so the notifier can key its deduplication on the same message
 // identity the player uses, without reaching into a private module.
 use crate::tui::player::{
@@ -116,6 +117,17 @@ enum UiEvent {
         chat: ChatId,
         message_id: MessageId,
         result: Result<Option<Vec<u8>>, BackendError>,
+    },
+    /// Result of a background `Messenger::download_media` for the open flow.
+    MediaDownloaded {
+        path: PathBuf,
+        result: Result<bool, BackendError>,
+    },
+    /// Result of a blocking OS open request (link/text target or downloaded
+    /// file).
+    OpenFinished {
+        target: PathBuf,
+        result: std::io::Result<()>,
     },
     /// Snapshot of the active session from a player worker; applied by
     /// `AppState::apply_playback_state` (a no-op if no session is active for
@@ -664,6 +676,12 @@ async fn run_app(
                         message_id,
                         result,
                     } => app.apply_video_media(chat, message_id, result).await,
+                    UiEvent::MediaDownloaded { path, result } => {
+                        app.apply_media_downloaded(path, result);
+                    }
+                    UiEvent::OpenFinished { target, result } => {
+                        app.apply_open_finished(target, result);
+                    }
                     UiEvent::PlaybackState(playback) => {
                         app.handle_playback_state(playback);
                     }
@@ -768,6 +786,11 @@ struct App {
     video_redraw_pending: Arc<AtomicBool>,
     notifier: Notifier,
     tx: mpsc::UnboundedSender<UiEvent>,
+    /// OS opener used for links, plain-text targets and downloaded media.
+    /// Injectable so tests never launch real applications.
+    open_target: Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>,
+    /// Root folder for media downloads opened from messages.
+    download_root: PathBuf,
     chat_load_task: Option<tokio::task::JoinHandle<()>>,
     /// In-flight media uploads, keyed by the optimistic message id. Cancelling
     /// aborts the task, which drops the send future and its network request.
@@ -817,6 +840,8 @@ impl App {
             video_redraw_pending,
             notifier,
             tx,
+            open_target: Arc::new(|path: &Path| open::that(path)),
+            download_root: crate::file::download_dir(),
             chat_load_task: None,
             uploads: HashMap::new(),
             key_sequence: Vec::new(),
@@ -955,6 +980,89 @@ impl App {
             let result = messenger.history_page(&task_chat, offset_id, 25).await;
             let _ = tx.send(UiEvent::HistoryPageResult(task_chat, result));
         }));
+    }
+
+    /// Resolve a message to its open target and ask for confirmation. Media
+    /// always wins over links/text; otherwise a provider-neutral link target
+    /// beats the rendered plain text. The resolved action is captured by the
+    /// question so selection changes cannot redirect it.
+    fn request_open_message(&mut self, msg: &Message) {
+        if let Some(media) = &msg.media {
+            let display_name = crate::file::download_display_name(media, &msg.message_id);
+            self.state.create_question(
+                format!("Do you want to open '{display_name}'?"),
+                ConfirmAction::OpenMedia {
+                    chat: msg.chat_id.clone(),
+                    message_id: msg.message_id.clone(),
+                    media: media.clone(),
+                },
+            );
+            return;
+        }
+
+        let target = msg
+            .text
+            .links()
+            .first()
+            .map(|link| link.url.clone())
+            .or_else(|| {
+                let plain = msg.text.plain().trim();
+                (!plain.is_empty()).then(|| plain.to_string())
+            });
+
+        let Some(target) = target else {
+            self.state.create_popup(PopupKind::Error(format!(
+                "Nothing to open in message {} from {}: it has no media, link, or text",
+                msg.message_id, msg.sender
+            )));
+            return;
+        };
+
+        self.state.create_question(
+            format!("Do you want to open '{target}'?"),
+            ConfirmAction::OpenTarget(target),
+        );
+    }
+
+    /// Hand `target` to the OS opener without blocking the UI thread, then
+    /// report the result back through `UiEvent::OpenFinished`.
+    fn spawn_open(&self, target: PathBuf) {
+        let opener = Arc::clone(&self.open_target);
+        let tx = self.tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = opener(&target);
+            let _ = tx.send(UiEvent::OpenFinished { target, result });
+        });
+    }
+
+    /// Apply a completed media download for the open flow. On success the
+    /// downloaded file itself is opened; missing media and download failures
+    /// become verbose error popups.
+    fn apply_media_downloaded(&mut self, path: PathBuf, result: Result<bool, BackendError>) {
+        self.state.finish_loading(LoadingArea::Inline);
+        match result {
+            Ok(true) => self.spawn_open(path),
+            Ok(false) => self.state.create_popup(PopupKind::Error(format!(
+                "The message has no downloadable media (nothing was written to '{}')",
+                path.display()
+            ))),
+            Err(error) => self.state.create_popup(PopupKind::Error(format!(
+                "Failed to download media to '{}': {error}",
+                path.display()
+            ))),
+        }
+    }
+
+    /// Apply a completed OS open request. Success is silent; a failure becomes
+    /// a verbose error popup instead of leaving the user guessing.
+    fn apply_open_finished(&mut self, target: PathBuf, result: std::io::Result<()>) {
+        match result {
+            Ok(()) => debug!(target = %target.display(), "opened target"),
+            Err(error) => self.state.create_popup(PopupKind::Error(format!(
+                "Failed to open '{}': {error}",
+                target.display()
+            ))),
+        }
     }
 
     fn open_image_popup(&mut self, msg: Message) {
@@ -1860,30 +1968,10 @@ impl App {
                 }
 
                 if key == km.open
-                    && let Some(msg) = &mut self.state.chat_state.selected_message()
+                    // TODO: Check for unnecessary clones
+                    && let Some(msg) = self.state.chat_state.selected_message().cloned()
                 {
-                    let text = msg.text.plain();
-                    if let Some(ref media) = msg.media {
-                        match media.kind {
-                            MediaKind::Document => {
-                                // TODO: implement media download > open in default app with
-                                // open::that
-                            }
-                            _ => {}
-                        }
-                    }
-
-                    // This should catch links: links are rendered raw as Message.text, try
-                    // to open it and generate a popup if fails
-                    match open::that(text) {
-                        Ok(_) => {}
-                        Err(err) => {
-                            self.state.create_popup(PopupKind::Error(format!(
-                                "Error opening {}: {err}",
-                                text
-                            )));
-                        }
-                    }
+                    self.request_open_message(&msg);
                 }
 
                 if key == km.select
@@ -2203,6 +2291,44 @@ impl App {
                     self.spawn_upload(local_id, draft);
                 }
             }
+            ConfirmAction::OpenMedia {
+                chat,
+                message_id,
+                media,
+            } => {
+                let display_name = crate::file::download_display_name(&media, &message_id);
+                let Some(messenger) = self.state.chat_owner(&chat).cloned() else {
+                    self.state.create_popup(PopupKind::Error(format!(
+                        "No messenger available to download '{display_name}' for {}",
+                        chat.platform()
+                    )));
+                    return;
+                };
+
+                if let Err(error) = crate::file::create_dir_all(&self.download_root) {
+                    self.state.create_popup(PopupKind::Error(format!(
+                        "Failed to create download directory '{}': {error}",
+                        self.download_root.display()
+                    )));
+                    return;
+                }
+
+                let dest =
+                    crate::file::unique_download_path(&self.download_root, &media, &message_id);
+                self.state.start_loading(
+                    LoadingArea::Inline,
+                    format!("Downloading {display_name}..."),
+                );
+
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    let result = messenger.download_media(&chat, &message_id, &dest).await;
+                    let _ = tx.send(UiEvent::MediaDownloaded { path: dest, result });
+                });
+            }
+            ConfirmAction::OpenTarget(target) => {
+                self.spawn_open(PathBuf::from(target));
+            }
         }
     }
 
@@ -2401,6 +2527,7 @@ mod tests {
     use super::*;
     use crate::backend::MessageMedia;
     use crate::backend::OutboundMessage;
+    use crate::backend::Text;
     use crate::backend::mock::MockMessenger;
     use crate::tui::chat::OpenChat;
     use ratatui::crossterm::event::{KeyCode, KeyEventKind, KeyEventState, KeyModifiers};
@@ -2688,6 +2815,62 @@ mod tests {
         });
         app.state.focus = Focus::Write;
         (app, keep_alive, rx)
+    }
+
+    fn open_flow_message(id: &str, text: impl Into<Text>, media: Option<MessageMedia>) -> Message {
+        Message {
+            message_id: MessageId::from(id),
+            chat_id: ChatId::Telegram(103),
+            sender: "Alice".into(),
+            author_id: None,
+            text: text.into(),
+            timestamp: 100,
+            from_me: false,
+            msg_actions: Vec::new(),
+            media,
+            reply_to_id: None,
+            reply_ctx: None,
+            pending: false,
+            failed: false,
+        }
+    }
+
+    /// An app with one selected message in Alice's mocked Telegram chat,
+    /// isolated download storage, and an opener that only records calls.
+    #[allow(clippy::type_complexity)]
+    async fn app_for_open_flow(
+        message: Message,
+    ) -> (
+        App,
+        tempfile::TempDir,
+        Arc<StdMutex<Vec<PathBuf>>>,
+        tokio::sync::broadcast::Receiver<BackendEvent>,
+        mpsc::UnboundedReceiver<UiEvent>,
+    ) {
+        let (mut app, keep_alive, rx) = app_with_open_telegram_chat().await;
+        let dir = tempfile::tempdir().unwrap();
+        app.download_root = dir.path().join("downloads");
+
+        let opened = Arc::new(StdMutex::new(Vec::new()));
+        let recorded = Arc::clone(&opened);
+        app.open_target = Arc::new(move |target: &Path| -> std::io::Result<()> {
+            recorded.lock().unwrap().push(target.to_path_buf());
+            Ok(())
+        });
+
+        let open_chat = app.state.chat_state.open_chat.as_mut().unwrap();
+        open_chat.chat.id = ChatId::Telegram(103);
+        open_chat.history = vec![message];
+        app.state.focus = Focus::Chat;
+        app.state.chat_state.message_list_state.select(Some(0));
+        (app, dir, opened, keep_alive, rx)
+    }
+
+    async fn recv_ui(rx: &mut mpsc::UnboundedReceiver<UiEvent>) -> UiEvent {
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("ui event should arrive")
+            .expect("ui channel stays open")
     }
 
     fn pasted_media() -> OutboundMessage {
@@ -4258,5 +4441,355 @@ mod tests {
             app.state.chat_state.pending_reply.is_none(),
             "no reply target without a message popup"
         );
+    }
+
+    #[tokio::test]
+    async fn o_confirms_downloads_and_opens_media_before_caption_or_link() {
+        let media = MessageMedia {
+            kind: MediaKind::Image,
+            caption: Some("caption https://example.com/caption".into()),
+            file_name: Some("sunset.png".into()),
+        };
+        let msg = open_flow_message("tg-5", "message text https://example.com/text", Some(media));
+        let (mut app, dir, opened, _keep_alive, mut rx) = app_for_open_flow(msg).await;
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('o'))).await;
+        match app.state.pop_up.as_ref().map(|p| &p.popup_type) {
+            Some(PopupKind::Question { prompt, action }) => {
+                assert_eq!(
+                    prompt, "Do you want to open 'sunset.png'?",
+                    "media must win over caption/link/text and use the sanitized file name"
+                );
+                assert!(matches!(
+                    action,
+                    ConfirmAction::OpenMedia { chat, message_id, .. }
+                        if *chat == ChatId::Telegram(103)
+                            && *message_id == MessageId::from("tg-5")
+                ));
+            }
+            other => panic!("expected open-media confirmation, got {other:?}"),
+        }
+
+        // Cancel first: nothing may be downloaded or opened.
+        app.handle_popup_key(KeyEvent::from(KeyCode::Char('2')))
+            .await;
+        assert!(app.state.pop_up.is_none());
+        assert!(!dir.path().join("downloads").exists());
+        assert!(opened.lock().unwrap().is_empty());
+        assert!(rx.try_recv().is_err());
+
+        // Confirm: the download runs through the captured action and reports
+        // inline progress until its result arrives.
+        app.handle_key(KeyEvent::from(KeyCode::Char('o'))).await;
+        app.handle_popup_key(KeyEvent::from(KeyCode::Char('1')))
+            .await;
+        assert!(app.state.pop_up.is_none());
+        assert!(
+            app.state
+                .loading
+                .as_ref()
+                .is_some_and(|loading| loading.area == LoadingArea::Inline
+                    && loading.context == "Downloading sunset.png..."),
+            "confirming media must claim the inline loading indicator"
+        );
+
+        let expected = dir.path().join("downloads").join("sunset.png");
+        let event = recv_ui(&mut rx).await;
+        let (path, result) = match event {
+            UiEvent::MediaDownloaded { path, result } => (path, result),
+            _ => panic!("expected a media download result"),
+        };
+        assert_eq!(path, expected);
+        match &result {
+            Ok(true) => {}
+            Ok(false) => panic!("mock image should download, got no media"),
+            Err(error) => panic!("mock image download failed: {error}"),
+        }
+        let bytes = std::fs::read(&path).expect("downloaded media should exist on disk");
+        assert_eq!(bytes.get(..4), Some(&b"\x89PNG"[..]));
+
+        app.apply_media_downloaded(path.clone(), result);
+        assert!(
+            app.state.loading.is_none(),
+            "download completion must release inline loading"
+        );
+        assert!(app.state.pop_up.is_none(), "opening success is silent");
+
+        let event = recv_ui(&mut rx).await;
+        match event {
+            UiEvent::OpenFinished { target, result } => {
+                assert_eq!(target, path);
+                assert!(result.is_ok());
+                app.apply_open_finished(target, result);
+            }
+            _ => panic!("expected an open result"),
+        }
+        assert_eq!(*opened.lock().unwrap(), vec![path]);
+        assert!(app.state.pop_up.is_none());
+    }
+
+    #[tokio::test]
+    async fn link_label_prompt_and_opener_use_the_text_link_url() {
+        let url = "https://example.com/full-target";
+        let text = Text::from_spans_and_links(
+            "see docs",
+            [],
+            [crate::backend::TextLink {
+                start: 4,
+                end: 8,
+                url: url.into(),
+            }],
+        );
+        let msg = open_flow_message("msg-link", text, None);
+        let (mut app, _dir, opened, _keep_alive, mut rx) = app_for_open_flow(msg).await;
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('o'))).await;
+        match app.state.pop_up.as_ref().map(|p| &p.popup_type) {
+            Some(PopupKind::Question { prompt, action }) => {
+                assert_eq!(prompt, &format!("Do you want to open '{url}'?"));
+                assert!(matches!(
+                    action,
+                    ConfirmAction::OpenTarget(target) if target == url
+                ));
+            }
+            other => panic!("expected open-target confirmation, got {other:?}"),
+        }
+
+        app.handle_popup_key(KeyEvent::from(KeyCode::Char('1')))
+            .await;
+        assert!(app.state.pop_up.is_none());
+        assert!(app.state.loading.is_none(), "links do not need a download");
+
+        let event = recv_ui(&mut rx).await;
+        match event {
+            UiEvent::OpenFinished { target, result } => {
+                assert_eq!(target, PathBuf::from(url));
+                assert!(result.is_ok());
+                app.apply_open_finished(target, result);
+            }
+            _ => panic!("expected an open result"),
+        }
+        assert_eq!(*opened.lock().unwrap(), vec![PathBuf::from(url)]);
+        assert!(app.state.pop_up.is_none(), "opening success is silent");
+    }
+
+    #[tokio::test]
+    async fn auto_detected_plain_url_opens_the_link_target_not_the_plain_sentence() {
+        let msg = open_flow_message("msg-url", "see https://example.com/docs.", None);
+        let (mut app, _dir, _opened, _keep_alive, _rx) = app_for_open_flow(msg).await;
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('o'))).await;
+
+        match app.state.pop_up.as_ref().map(|p| &p.popup_type) {
+            Some(PopupKind::Question { prompt, action }) => {
+                assert_eq!(prompt, "Do you want to open 'https://example.com/docs'?");
+                assert!(matches!(
+                    action,
+                    ConfirmAction::OpenTarget(target) if target == "https://example.com/docs"
+                ));
+            }
+            other => panic!("expected open-target confirmation, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_text_fallback_trims_whitespace_before_opening() {
+        let msg = open_flow_message("msg-plain", "  /tmp/report.txt \n", None);
+        let (mut app, _dir, opened, _keep_alive, _rx) = app_for_open_flow(msg).await;
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('o'))).await;
+        match app.state.pop_up.as_ref().map(|p| &p.popup_type) {
+            Some(PopupKind::Question { prompt, action }) => {
+                assert_eq!(prompt, "Do you want to open '/tmp/report.txt'?");
+                assert!(matches!(
+                    action,
+                    ConfirmAction::OpenTarget(target) if target == "/tmp/report.txt"
+                ));
+            }
+            other => panic!("expected open-target confirmation, got {other:?}"),
+        }
+
+        app.handle_popup_key(KeyEvent::from(KeyCode::Esc)).await;
+        assert!(app.state.pop_up.is_none());
+        assert!(opened.lock().unwrap().is_empty(), "Esc must not open");
+    }
+
+    #[tokio::test]
+    async fn message_with_nothing_openable_shows_a_verbose_error() {
+        let msg = open_flow_message("msg-empty", " \n\t ", None);
+        let (mut app, _dir, opened, _keep_alive, _rx) = app_for_open_flow(msg).await;
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('o'))).await;
+
+        match app.state.pop_up.as_ref().map(|p| &p.popup_type) {
+            Some(PopupKind::Error(error)) => {
+                assert!(error.contains("Nothing to open"), "got {error}");
+                assert!(error.contains("msg-empty"), "got {error}");
+                assert!(error.contains("Alice"), "got {error}");
+            }
+            other => panic!("expected an error popup, got {other:?}"),
+        }
+        assert!(opened.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelling_media_confirmation_does_not_download_or_open() {
+        let media = MessageMedia {
+            kind: MediaKind::Image,
+            caption: None,
+            file_name: Some("sunset.png".into()),
+        };
+        let msg = open_flow_message("tg-5", "", Some(media));
+        let (mut app, dir, opened, _keep_alive, mut rx) = app_for_open_flow(msg).await;
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('o'))).await;
+        app.handle_popup_key(KeyEvent::from(KeyCode::Char('2')))
+            .await;
+
+        assert!(app.state.pop_up.is_none());
+        assert!(app.state.loading.is_none());
+        assert!(opened.lock().unwrap().is_empty());
+        assert!(
+            !dir.path().join("downloads").exists(),
+            "declining must not create the download directory"
+        );
+        assert!(rx.try_recv().is_err(), "declining must not spawn a task");
+    }
+
+    #[tokio::test]
+    async fn missing_media_download_result_shows_an_error_and_clears_loading() {
+        // The mock's video message has no fixture bytes, so download_media
+        // reports Ok(false).
+        let media = MessageMedia {
+            kind: MediaKind::Video,
+            caption: None,
+            file_name: Some("clip.mp4".into()),
+        };
+        let msg = open_flow_message("tg-7", "", Some(media));
+        let (mut app, dir, opened, _keep_alive, mut rx) = app_for_open_flow(msg).await;
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('o'))).await;
+        app.handle_popup_key(KeyEvent::from(KeyCode::Char('1')))
+            .await;
+        assert!(
+            app.state
+                .loading
+                .as_ref()
+                .is_some_and(|loading| loading.area == LoadingArea::Inline)
+        );
+
+        let event = recv_ui(&mut rx).await;
+        let (path, result) = match event {
+            UiEvent::MediaDownloaded { path, result } => (path, result),
+            _ => panic!("expected a media download result"),
+        };
+        assert!(matches!(result, Ok(false)));
+        assert_eq!(path, dir.path().join("downloads").join("clip.mp4"));
+        assert!(!path.exists());
+
+        app.apply_media_downloaded(path.clone(), result);
+        assert!(app.state.loading.is_none());
+        match app.state.pop_up.as_ref().map(|p| &p.popup_type) {
+            Some(PopupKind::Error(error)) => {
+                assert!(error.contains("no downloadable media"), "got {error}");
+                assert!(error.contains("clip.mp4"), "got {error}");
+            }
+            other => panic!("expected an error popup, got {other:?}"),
+        }
+        assert!(opened.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn media_download_backend_error_is_shown_verbosely_and_clears_loading() {
+        let msg = open_flow_message("tg-5", "", None);
+        let (mut app, dir, opened, _keep_alive, _rx) = app_for_open_flow(msg).await;
+        let path = dir.path().join("downloads").join("sunset.png");
+
+        app.state
+            .start_loading(LoadingArea::Inline, "Downloading sunset.png...");
+        app.apply_media_downloaded(
+            path.clone(),
+            Err(BackendError::Other("network offline".into())),
+        );
+
+        assert!(app.state.loading.is_none());
+        match app.state.pop_up.as_ref().map(|p| &p.popup_type) {
+            Some(PopupKind::Error(error)) => {
+                assert!(error.contains("Failed to download media"), "got {error}");
+                assert!(error.contains("sunset.png"), "got {error}");
+                assert!(error.contains("network offline"), "got {error}");
+            }
+            other => panic!("expected an error popup, got {other:?}"),
+        }
+        assert!(opened.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn media_download_directory_failure_does_not_start_a_download() {
+        let media = MessageMedia {
+            kind: MediaKind::Image,
+            caption: None,
+            file_name: Some("sunset.png".into()),
+        };
+        let msg = open_flow_message("tg-5", "", Some(media));
+        let (mut app, dir, opened, _keep_alive, mut rx) = app_for_open_flow(msg).await;
+        let blocked = dir.path().join("downloads");
+        std::fs::write(&blocked, b"not a directory").unwrap();
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('o'))).await;
+        app.handle_popup_key(KeyEvent::from(KeyCode::Char('1')))
+            .await;
+
+        assert!(app.state.loading.is_none());
+        match app.state.pop_up.as_ref().map(|p| &p.popup_type) {
+            Some(PopupKind::Error(error)) => {
+                assert!(
+                    error.contains("Failed to create download directory"),
+                    "got {error}"
+                );
+                assert!(error.contains("downloads"), "got {error}");
+            }
+            other => panic!("expected an error popup, got {other:?}"),
+        }
+        assert!(opened.lock().unwrap().is_empty());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn opener_failure_shows_a_verbose_error_popup() {
+        let msg = open_flow_message("msg-open", "openme", None);
+        let (mut app, _dir, _old_opened, _keep_alive, mut rx) = app_for_open_flow(msg).await;
+        let attempted = Arc::new(StdMutex::new(Vec::new()));
+        let recorded = Arc::clone(&attempted);
+        app.open_target = Arc::new(move |target: &Path| -> std::io::Result<()> {
+            recorded.lock().unwrap().push(target.to_path_buf());
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no handler for test target",
+            ))
+        });
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('o'))).await;
+        app.handle_popup_key(KeyEvent::from(KeyCode::Char('1')))
+            .await;
+        assert!(app.state.pop_up.is_none());
+
+        let event = recv_ui(&mut rx).await;
+        match event {
+            UiEvent::OpenFinished { target, result } => {
+                assert_eq!(target, PathBuf::from("openme"));
+                assert!(result.is_err());
+                app.apply_open_finished(target, result);
+            }
+            _ => panic!("expected an open result"),
+        }
+        assert_eq!(*attempted.lock().unwrap(), vec![PathBuf::from("openme")]);
+        match app.state.pop_up.as_ref().map(|p| &p.popup_type) {
+            Some(PopupKind::Error(error)) => {
+                assert_eq!(error, "Failed to open 'openme': no handler for test target");
+            }
+            other => panic!("expected an error popup, got {other:?}"),
+        }
+        assert!(app.state.loading.is_none());
     }
 }

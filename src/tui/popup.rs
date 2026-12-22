@@ -3,7 +3,9 @@ use ratatui::widgets::{Block, Clear, Paragraph};
 use std::fmt::Debug;
 use std::time::Instant;
 
-use crate::backend::{ChatId, Message, MessageAction, MessageId, OutboundMessage, Text, TextStyle};
+use crate::backend::{
+    ChatId, Message, MessageAction, MessageId, MessageMedia, OutboundMessage, Text, TextStyle,
+};
 use crate::helpers::{
     LinkedLine, apply_linked_lines, apply_text_style, calc_height, line_links_from_runs,
     popup_area, styled_lines, wrap_styled, wrap_text,
@@ -25,6 +27,15 @@ pub enum ConfirmAction {
         /// path-text paste. `None` for clipboard-acquired media.
         fallback_text: Option<String>,
     },
+    /// Download a captured message's media to disk, then hand the downloaded
+    /// file to the OS opener.
+    OpenMedia {
+        chat: ChatId,
+        message_id: MessageId,
+        media: MessageMedia,
+    },
+    /// Open a resolved link URL or trimmed plain-text target through the OS.
+    OpenTarget(String),
 }
 
 impl Debug for ConfirmAction {
@@ -58,6 +69,18 @@ impl Debug for ConfirmAction {
                     .field("fallback_text", fallback_text)
                     .finish()
             }
+            Self::OpenMedia {
+                chat,
+                message_id,
+                media,
+            } => f
+                .debug_struct("OpenMedia")
+                .field("chat", chat)
+                .field("message_id", message_id)
+                .field("kind", &media.kind)
+                .field("file_name", &media.file_name)
+                .finish(),
+            Self::OpenTarget(target) => f.debug_tuple("OpenTarget").field(target).finish(),
         }
     }
 }

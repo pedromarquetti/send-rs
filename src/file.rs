@@ -145,7 +145,6 @@ pub(crate) fn download_display_name(media: &MessageMedia, message_id: &MessageId
 /// Pick a path in `dir` for a fresh download. Existing destinations and
 /// in-progress `.part` files are avoided by appending ` (1)`, ` (2)`, … before
 /// the extension, preserving the OS file association.
-#[allow(dead_code, reason = "wired by the TUI open flow in the next phase")]
 pub(crate) fn unique_download_path(
     dir: &Path,
     media: &MessageMedia,
