@@ -264,6 +264,7 @@ pub struct ReplyContext {
 pub enum MessageAction {
     // TODO: implement "forward" -> forward messages to other users
     Copy,
+    Open,
     Reply,
     Edit,
     Delete,

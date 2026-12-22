@@ -148,7 +148,7 @@ platform to download the executable.
 - [x] crates.io build - Make the binary available in `cargo install`
 - [ ] View contact/group info
 - [ ] Delete chat
-- [ ] Open links/URLs in default OS program
+- [x] Open media, links/URLs, and text in the default OS program (after confirming; media downloads first)
 - [x] Descriptive error handling
 - [x] WhatsApp integration - Core WhatsApp integration
 - [x] Message actions (reply, edit, delete) for whatsapp
@@ -199,6 +199,7 @@ pane_next = "tab"
 dismiss = "esc"
 quit = "ctrl+c"
 open_settings = "s"
+open = "o"
 focus_write = "i"
 scroll_to_top = "g"
 scroll_to_bottom = "G"
@@ -382,6 +383,7 @@ dormant (no connection, no QR). To exercise the offline-recovery path:
 | `s`         | Normal mode      | open settings                                                                                                                                                                    |
 | `i`         | Chat             | Focus on 'write message'                                                                                                                                                         |
 | `yy`        | Chat             | Copy the selected message's text to the clipboard. The first `y` waits for the second; `Esc` cancels the sequence.                                                               |
+| `o`         | Chat             | Open the selected message's media, first link, or text in the default OS program. Prompts with `1` to confirm or `2`/`Esc` to cancel; media is downloaded first. Popups also offer `Open` as a numbered action. |
 | `cc`        | Chat             | Edit the selected message (or chat, in the future). First `c` waits for the second; `Esc` cancels the sequence.                                                                  |
 | `dd`        | Chat             | Delete the selected message (or chat, in the future). The first `d` waits for the second; `Esc` cancels the sequence.                                                            |
 | `PgUp/PgDn` | Chat             | Page up / down on chat history (fixed, not configurable)                                                                                                                         |

@@ -2259,8 +2259,8 @@ impl AppState {
     pub fn print_help(&self) -> String {
         let km = &self.config.keys;
         let quick_actions = format!(
-            "reply -> {}\ndelete -> {}\nedit -> {}\n",
-            km.reply_msg, km.delete, km.change
+            "reply -> {}\ndelete -> {}\nedit -> {}\nopen -> {}\n",
+            km.reply_msg, km.delete, km.change, km.open
         );
         let mut s = format!(
             "Help Menu
@@ -2300,8 +2300,8 @@ impl AppState {
         let scroll = format!("up/down:{}/{}", km.scroll_up, km.scroll_down);
         let select = format!("select:{}", km.select);
         let quick_actions = format!(
-            "reply:{} ; delete:{} ; edit:{}",
-            km.reply_msg, km.delete, km.change
+            "reply:{} ; delete:{} ; edit:{} ; open:{}",
+            km.reply_msg, km.delete, km.change, km.open
         );
         let common =
             quit.clone() + " ; " + &pane_change + " ; " + &search + " ; " + &scroll + " ; ";

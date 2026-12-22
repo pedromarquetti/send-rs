@@ -39,9 +39,10 @@ pub fn available_message_actions(message: &crate::backend::Message) -> Vec<Messa
         return vec![MessageAction::Retry, MessageAction::Delete];
     }
 
-    let mut actions = Vec::with_capacity(4);
+    let mut actions = Vec::with_capacity(5);
     actions.push(MessageAction::Reply);
     actions.push(MessageAction::Copy);
+    actions.push(MessageAction::Open);
 
     if message.from_me {
         actions.extend([MessageAction::Edit, MessageAction::Delete]);
@@ -860,14 +861,21 @@ mod tests {
     }
 
     #[test]
-    fn incoming_messages_only_offer_reply() {
+    fn incoming_messages_offer_reply_copy_and_open() {
         let message = sample_message(false, false, false);
         let actions = available_message_actions(&message);
-        assert_eq!(actions, vec![MessageAction::Reply, MessageAction::Copy]);
+        assert_eq!(
+            actions,
+            vec![
+                MessageAction::Reply,
+                MessageAction::Copy,
+                MessageAction::Open
+            ]
+        );
     }
 
     #[test]
-    fn outgoing_messages_offer_edit_and_delete() {
+    fn outgoing_messages_offer_open_before_edit_and_delete() {
         let message = sample_message(true, false, false);
         let actions = available_message_actions(&message);
         assert_eq!(
@@ -875,6 +883,7 @@ mod tests {
             vec![
                 MessageAction::Reply,
                 MessageAction::Copy,
+                MessageAction::Open,
                 MessageAction::Edit,
                 MessageAction::Delete
             ]

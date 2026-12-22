@@ -880,6 +880,7 @@ fn message_actions_line(msg: &Message) -> Line<'static> {
                 MessageAction::Delete => format!("[{}] Delete", i + 1),
                 MessageAction::Retry => format!("[{}] Retry", i + 1),
                 MessageAction::Copy => format!("[{}] Copy", i + 1),
+                MessageAction::Open => format!("[{}] Open", i + 1),
             };
             Span::from(format!("  {label}"))
         })
@@ -893,6 +894,35 @@ mod tests {
     use super::*;
     use crate::backend::TextLink;
     use crate::helpers::LineLink;
+
+    #[test]
+    fn message_actions_line_renders_open_after_copy() {
+        let msg = Message {
+            message_id: MessageId::from("msg-1"),
+            chat_id: ChatId::Myself,
+            sender: "Them".into(),
+            author_id: None,
+            text: Text::from("hello"),
+            timestamp: 0,
+            from_me: false,
+            msg_actions: vec![
+                MessageAction::Reply,
+                MessageAction::Copy,
+                MessageAction::Open,
+            ],
+            media: None,
+            reply_to_id: None,
+            reply_ctx: None,
+            pending: false,
+            failed: false,
+        };
+        let rendered: String = message_actions_line(&msg)
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(rendered, "  [1] Reply  [2] Copy  [3] Open");
+    }
 
     #[test]
     fn styled_wrapped_lines_preserves_link_target_when_truncated() {

@@ -2198,17 +2198,18 @@ impl App {
                 && let Some(digit) = c.to_digit(10)
             {
                 let idx = (digit as usize).saturating_sub(1);
-                (idx < msg.msg_actions.len())
-                    .then(|| (msg.msg_actions[idx].clone(), msg.message_id.clone()))
+                (idx < msg.msg_actions.len()).then(|| (msg.msg_actions[idx].clone(), msg.clone()))
             } else {
                 None
             }
         };
 
-        if let Some((action, msg_id)) = action {
+        if let Some((action, msg)) = action {
             self.dismiss_popup();
+            let msg_id = msg.message_id.clone();
             match action {
                 MessageAction::Reply => self.state.reply_to_message(&msg_id),
+                MessageAction::Open => self.request_open_message(&msg),
                 MessageAction::Edit => {
                     self.state.edit_message(&msg_id);
                 }
@@ -3234,6 +3235,145 @@ mod tests {
                 .history
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn popup_open_action_uses_each_popup_kind_message_not_chat_selection() {
+        let mut chat = telegram_chat();
+        chat.id = ChatId::Telegram(103);
+        let mut selected = open_flow_message(
+            "selected-msg",
+            "selected https://example.com/selected",
+            Some(MessageMedia {
+                kind: MediaKind::Image,
+                caption: None,
+                file_name: Some("selected.png".into()),
+            }),
+        );
+        selected.msg_actions = available_message_actions(&selected);
+
+        for kind in ["message", "image", "audio", "video"] {
+            let mut app = test_app().await;
+            app.state.chat_state.open_chat = Some(OpenChat {
+                chat: chat.clone(),
+                history: vec![selected.clone()],
+                has_more_history: false,
+            });
+            app.state.chat_state.message_list_state.select(Some(0));
+
+            let mut target = match kind {
+                "message" => open_flow_message("message-popup", "https://example.com/popup", None),
+                "image" => open_flow_message(
+                    "image-popup",
+                    "",
+                    Some(MessageMedia {
+                        kind: MediaKind::Image,
+                        caption: None,
+                        file_name: Some("popup.png".into()),
+                    }),
+                ),
+                "audio" => open_flow_message(
+                    "audio-popup",
+                    "",
+                    Some(MessageMedia {
+                        kind: MediaKind::Audio {
+                            duration_secs: Some(2),
+                            is_voice: true,
+                            waveform: None,
+                        },
+                        caption: None,
+                        file_name: Some("voice.ogg".into()),
+                    }),
+                ),
+                "video" => open_flow_message(
+                    "video-popup",
+                    "",
+                    Some(MessageMedia {
+                        kind: MediaKind::Video,
+                        caption: None,
+                        file_name: Some("clip.mp4".into()),
+                    }),
+                ),
+                _ => unreachable!(),
+            };
+            target.msg_actions = available_message_actions(&target);
+            assert_eq!(
+                target.msg_actions.get(2),
+                Some(&MessageAction::Open),
+                "{kind} popup must expose Open as action 3"
+            );
+
+            let popup = match kind {
+                "message" => PopupKind::Message(target.clone()),
+                "image" => PopupKind::Image(ImagePopup {
+                    msg: target.clone(),
+                    view: ImageWidgetState::new(app.tx.clone()),
+                }),
+                "audio" => PopupKind::Audio(AudioPopup {
+                    msg: target.clone(),
+                    playback: None,
+                    error_note: None,
+                }),
+                "video" => PopupKind::Video(VideoPopup {
+                    msg: target.clone(),
+                    view: VideoWidgetState::new(
+                        Arc::new(Mutex::new(None)),
+                        ratatui_image::picker::Picker::halfblocks(),
+                        app.tx.clone(),
+                        Arc::new(AtomicBool::new(false)),
+                    ),
+                    playback: None,
+                    audio: None,
+                    error_note: None,
+                }),
+                _ => unreachable!(),
+            };
+            app.state.create_popup(popup);
+
+            app.handle_popup_key(KeyEvent::from(KeyCode::Char('3')))
+                .await;
+
+            match app.state.pop_up.as_ref().map(|p| &p.popup_type) {
+                Some(PopupKind::Question { prompt, action }) => match kind {
+                    "message" => {
+                        assert_eq!(prompt, "Do you want to open 'https://example.com/popup'?");
+                        assert!(matches!(
+                            action,
+                            ConfirmAction::OpenTarget(target)
+                                if target == "https://example.com/popup"
+                        ));
+                    }
+                    "image" => {
+                        assert_eq!(prompt, "Do you want to open 'popup.png'?");
+                        assert!(matches!(
+                            action,
+                            ConfirmAction::OpenMedia { message_id, .. }
+                                if *message_id == MessageId::from("image-popup")
+                        ));
+                    }
+                    "audio" => {
+                        assert_eq!(prompt, "Do you want to open 'voice.ogg'?");
+                        assert!(matches!(
+                            action,
+                            ConfirmAction::OpenMedia { message_id, .. }
+                                if *message_id == MessageId::from("audio-popup")
+                        ));
+                    }
+                    "video" => {
+                        assert_eq!(prompt, "Do you want to open 'clip.mp4'?");
+                        assert!(matches!(
+                            action,
+                            ConfirmAction::OpenMedia { message_id, .. }
+                                if *message_id == MessageId::from("video-popup")
+                        ));
+                    }
+                    _ => unreachable!(),
+                },
+                other => panic!(
+                    "expected the {kind} popup Open action to ask for confirmation, got {other:?}"
+                ),
+            }
+        }
     }
 
     #[tokio::test]
