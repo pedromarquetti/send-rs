@@ -48,10 +48,7 @@ async fn main() -> Result<()> {
         );
     }
 
-    let log_path = dirs::data_local_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("sender")
-        .join("sender.log");
+    let log_path = file::data_dir().join("sender.log");
 
     if let Some(parent) = log_path.parent() {
         let _ = file::create_dir_all(parent);
