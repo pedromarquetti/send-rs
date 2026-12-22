@@ -115,6 +115,7 @@ impl NotificationsConfig {
 #[serde(default)]
 pub struct KeymapConfig {
     pub help: String,
+    pub open: String,
     pub search_text: String,
     pub scroll_up: String,
     pub scroll_down: String,
@@ -153,6 +154,7 @@ impl Default for KeymapConfig {
     fn default() -> Self {
         Self {
             help: "?".into(),
+            open: "o".into(),
             copy: "yy".into(),
             delete: "dd".into(),
             change: "cc".into(),
@@ -185,6 +187,7 @@ impl KeymapConfig {
     pub fn parse(&self) -> Result<Keymap> {
         Ok(Keymap {
             help: parse_key(&self.help)?,
+            open: parse_key(&self.open)?,
             copy: parse_key_sequence(&self.copy)?,
             change: parse_key_sequence(&self.change)?,
             delete: parse_key_sequence(&self.delete)?,
@@ -216,6 +219,7 @@ impl KeymapConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Keymap {
     pub help: KeyEvent,
+    pub open: KeyEvent,
     pub scroll_up: KeyEvent,
     pub search_text: KeyEvent,
     pub scroll_down: KeyEvent,

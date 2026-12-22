@@ -348,14 +348,12 @@ pub struct Message {
     /// Opaque to the UI; used to route per-author protocol actions such as
     /// group read receipts. Providers that have no such id leave it unset.
     #[serde(default)]
-    // TODO: check if this field can be merged with `sender`
     pub author_id: Option<String>,
     pub text: Text,
     pub timestamp: i64,
     pub from_me: bool,
     pub msg_actions: Vec<MessageAction>,
 
-    // TODO: check if these two are redundant
     pub media: Option<MessageMedia>,
     pub reply_to_id: Option<MessageId>,
 

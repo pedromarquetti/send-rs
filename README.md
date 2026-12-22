@@ -147,6 +147,8 @@ platform to download the executable.
 - [x] Help menu Popup to show keymaps
 - [x] crates.io build - Make the binary available in `cargo install`
 - [ ] View contact/group info
+- [ ] Delete chat
+- [ ] Open links/URLs in default OS program
 - [x] Descriptive error handling
 - [x] WhatsApp integration - Core WhatsApp integration
 - [x] Message actions (reply, edit, delete) for whatsapp
@@ -540,7 +542,7 @@ libraries already support but senders has not wired up yet are not listed here.
 > check our code first. Only check upstream (Grammers/whatsapp-rust) if our
 > logic is correct.
 
-- [ ] **WhatsApp** - Phone-created groups are not getting the proper name, the
+- [x] **WhatsApp** - Phone-created groups are not getting the proper name, the
       name displayed in Senders is the name of the person who added/invited you.
       TODO: check wether this is our or upstream issue
 - [ ] **WhatsApp** - Check group message mention/reply logic: iPhone users are

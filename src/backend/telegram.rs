@@ -95,7 +95,7 @@ fn telegram_media_kind(msg: &message::Message) -> Option<MediaKind> {
         grammers_client::media::Media::Dice(_) => Some(MediaKind::Unsupported),
         grammers_client::media::Media::Venue(_) => Some(MediaKind::Unsupported),
         grammers_client::media::Media::GeoLive(_) => Some(MediaKind::Unsupported),
-        grammers_client::media::Media::WebPage(_) => Some(MediaKind::Unsupported),
+        grammers_client::media::Media::WebPage(_) => None,
         grammers_client::media::Media::Contact(_) => Some(MediaKind::Unsupported),
         grammers_client::media::Media::Poll(_) => Some(MediaKind::Unsupported),
         _ => Some(MediaKind::Unsupported),

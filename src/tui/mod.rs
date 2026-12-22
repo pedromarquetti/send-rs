@@ -1381,13 +1381,12 @@ impl App {
             return;
         };
 
-        match self
-            .state
-            .copy_to_clipboard(message.text.plain().to_string())
-        {
+        let data = message.text.plain().to_string();
+
+        match self.state.copy_to_clipboard(data.clone()) {
             Ok(()) => self
                 .state
-                .create_popup(PopupKind::Info(String::from("Copied to clipboard!"))),
+                .create_popup(PopupKind::Info(format!("Copied '{data}' to clipboard!"))),
             Err(err) => {
                 debug!("error copying to clipboard {err}");
                 self.state.create_popup(PopupKind::Error(format!("{err}")));
@@ -1793,7 +1792,9 @@ impl App {
                     } else {
                         self.state.chat_state.message_list_state.select_previous();
                     }
-                } else if key == km.scroll_down {
+                }
+
+                if key == km.scroll_down {
                     let len = self.state.chat_state.message_list_len();
                     if len > 0 {
                         let current = self
@@ -1807,19 +1808,25 @@ impl App {
                             .message_list_state
                             .select(Some(current.saturating_add(1).min(len - 1)));
                     }
-                } else if key == km.scroll_to_top {
+                }
+
+                if key == km.scroll_to_top {
                     let len = self.state.chat_state.message_list_len();
                     self.state
                         .chat_state
                         .message_list_state
                         .select((len > 0).then_some(0));
-                } else if key == km.scroll_to_bottom {
+                }
+
+                if key == km.scroll_to_bottom {
                     let len = self.state.chat_state.message_list_len();
                     self.state
                         .chat_state
                         .message_list_state
                         .select((len > 0).then_some(len - 1));
-                } else if key.code == KeyCode::PageUp {
+                }
+
+                if key.code == KeyCode::PageUp {
                     if let Some(current) = self.state.chat_state.message_list_state.selected()
                         && current > 0
                     {
@@ -1829,7 +1836,8 @@ impl App {
                     } else if self.state.chat_state.message_list_len() > 0 {
                         self.load_more_history();
                     }
-                } else if key.code == KeyCode::PageDown {
+                }
+                if key.code == KeyCode::PageDown {
                     // TODO: use scroll_up_by/ scroll_down_by here
                     let page = self.state.chat_state.visible_page;
 
@@ -1849,10 +1857,41 @@ impl App {
                         .chat_state
                         .message_list_state
                         .select(Some(new.min(len - 1)));
-                } else if key == km.select
+                }
+
+                if key == km.open
+                    && let Some(msg) = &mut self.state.chat_state.selected_message()
+                {
+                    let text = msg.text.plain();
+                    if let Some(ref media) = msg.media {
+                        match media.kind {
+                            MediaKind::Document => {
+                                // TODO: implement media download > open in default app with
+                                // open::that
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    // This should catch links: links are rendered raw as Message.text, try
+                    // to open it and generate a popup if fails
+                    match open::that(text) {
+                        Ok(_) => {}
+                        Err(err) => {
+                            self.state.create_popup(PopupKind::Error(format!(
+                                "Error opening {}: {err}",
+                                text
+                            )));
+                        }
+                    }
+                }
+
+                if key == km.select
                     && let Some(msg) = self.state.chat_state.selected_message()
                 {
                     let mut msg = msg.clone();
+
+                    // msg reply code
                     if msg.reply_ctx.is_none()
                         && msg.reply_to_id.is_some()
                         && let Some(messenger) = self.state.chat_owner(&msg.chat_id)
