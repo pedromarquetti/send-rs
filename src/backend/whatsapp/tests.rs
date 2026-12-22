@@ -2314,7 +2314,42 @@ fn a_stored_video_ref_downloads_as_a_video() {
         Some(MediaType::Sticker)
     );
     // Kinds that are never captured into `media_refs` have nothing to fetch.
-    assert_eq!(ref_media_type(&MediaKind::Document), None);
+    assert_eq!(
+        ref_media_type(&MediaKind::Document),
+        Some(MediaType::Document)
+    );
+    assert_eq!(ref_media_type(&MediaKind::Unsupported), None);
+}
+
+#[test]
+fn document_media_ref_extracts_cdn_fields_and_skips_incomplete_documents() {
+    let doc = build(|value: &mut wa::Message| {
+        value.document_message =
+            MessageField::some(build(|value: &mut wa::message::DocumentMessage| {
+                value.direct_path = Some("/v/t62.7118-24/55555_66666".into());
+                value.media_key = Some(vec![0, 1, 2, 3]);
+                value.file_sha256 = Some(vec![4, 5, 6, 7]);
+                value.file_enc_sha256 = Some(vec![8, 9, 10, 11]);
+                value.file_length = Some(65536);
+                value.file_name = Some("report.pdf".into());
+                value.mimetype = Some("application/pdf".into());
+            }));
+    });
+    let r = wa_media_ref(&doc).expect("complete document yields a ref");
+    assert_eq!(r.kind, MediaKind::Document);
+    assert_eq!(r.direct_path, "/v/t62.7118-24/55555_66666");
+    assert_eq!(r.media_key, vec![0, 1, 2, 3]);
+    assert_eq!(r.file_length, 65536);
+
+    // A document missing its media key cannot be decrypted later.
+    let no_key = build(|value: &mut wa::Message| {
+        value.document_message =
+            MessageField::some(build(|value: &mut wa::message::DocumentMessage| {
+                value.direct_path = Some("/v/doc".into());
+                value.file_length = Some(65536);
+            }));
+    });
+    assert!(wa_media_ref(&no_key).is_none());
 }
 
 #[test]

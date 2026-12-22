@@ -7,10 +7,10 @@ use whatsapp_rust::waproto::whatsapp::Message as WaMessage;
 
 /// CDN fields needed to re-download one media message's bytes on demand,
 /// mirroring whatsapp-rust's `DownloadParams` but kept serde-friendly (its
-/// `MediaType` has no serde impls). Built from an image/audio/video message's
-/// raw fields and rebuilt into `DownloadParams`
-/// (`MediaType::{Image, Audio, Video}`) at fetch time. Holds no media bytes —
-/// only the references that fetch them.
+/// `MediaType` has no serde impls). Built from an image/audio/video/document
+/// message's raw fields and rebuilt into `DownloadParams` (`MediaType::{Image,
+/// Audio, Video, Document}`) at fetch time. Holds no media bytes — only the
+/// references that fetch them.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(super) struct MediaRef {
@@ -140,14 +140,31 @@ fn sticker_media_ref(msg: &WaMessage) -> Option<MediaRef> {
     })
 }
 
-/// CDN reference for a message's on-demand media (image, video, PTV, audio or
-/// sticker), whichever it carries, or `None` when there is none or it is
-/// incomplete.
+/// The persisted CDN reference for a document message, if it carries every
+/// field needed to download+decrypt it later. File names and mimetypes are
+/// display metadata and do not affect decryption.
+fn document_media_ref(msg: &WaMessage) -> Option<MediaRef> {
+    let doc = msg.get_base_message().document_message.as_option()?;
+
+    Some(MediaRef {
+        kind: MediaKind::Document,
+        direct_path: doc.direct_path.as_ref()?.clone(),
+        media_key: doc.media_key.as_ref()?.clone(),
+        file_sha256: doc.file_sha256.as_ref()?.clone(),
+        file_enc_sha256: doc.file_enc_sha256.as_ref()?.clone(),
+        file_length: doc.file_length?,
+    })
+}
+
+/// CDN reference for a message's on-demand media (image, video, PTV, audio,
+/// document or sticker), whichever it carries, or `None` when there is none or
+/// it is incomplete.
 pub(super) fn wa_media_ref(msg: &WaMessage) -> Option<MediaRef> {
     image_media_ref(msg)
         .or_else(|| video_message_ref(msg))
         .or_else(|| ptv_media_ref(msg))
         .or_else(|| audio_media_ref(msg))
+        .or_else(|| document_media_ref(msg))
         .or_else(|| sticker_media_ref(msg))
 }
 
@@ -159,6 +176,7 @@ pub(super) fn ref_media_type(kind: &MediaKind) -> Option<MediaType> {
         MediaKind::Image => Some(MediaType::Image),
         MediaKind::Video | MediaKind::Gif | MediaKind::VideoNote => Some(MediaType::Video),
         MediaKind::Audio { .. } => Some(MediaType::Audio),
+        MediaKind::Document => Some(MediaType::Document),
         MediaKind::Sticker | MediaKind::AnimatedSticker => Some(MediaType::Sticker),
         _ => None,
     }

@@ -17,7 +17,7 @@ use grammers_session::updates::UpdatesLike;
 use grammers_tl_types as tl;
 use std::collections::HashMap;
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -1053,6 +1053,35 @@ impl TelegramMessenger {
         )))
     }
 
+    /// Fetch a message's downloadable media by id. `None` when the message id
+    /// is not numeric, the message is gone, or it carries no media.
+    async fn fetch_media(
+        &self,
+        chat: &ChatId,
+        message_id: &MessageId,
+    ) -> Result<Option<(grammers_client::media::Media, i32)>, BackendError> {
+        let bare_id = match chat {
+            ChatId::Telegram(id) => *id,
+            _ => return Err(BackendError::Other("not a Telegram chat".into())),
+        };
+        let Some(id) = message_id.to_i32() else {
+            return Ok(None);
+        };
+
+        let peer_ref = self.resolve_chat_peer(bare_id).await?;
+        let client = self.current_client().await;
+        let Some(msg) = client
+            .get_messages_by_id(peer_ref, &[id])
+            .await?
+            .into_iter()
+            .flatten()
+            .next()
+        else {
+            return Ok(None);
+        };
+        Ok(msg.media().map(|media| (media, id)))
+    }
+
     async fn fetch_chats_once(&self) -> Result<Vec<Chat>, BackendError> {
         info!("Fetching Telegram dialogs...");
 
@@ -1598,30 +1627,12 @@ impl Messenger for TelegramMessenger {
         chat: &ChatId,
         message_id: &MessageId,
     ) -> Result<Option<Vec<u8>>, BackendError> {
-        let bare_id = match chat {
-            ChatId::Telegram(id) => *id,
-            _ => return Err(BackendError::Other("not a Telegram chat".into())),
-        };
-        let Some(id) = message_id.to_i32() else {
+        let Some((media, id)) = self.fetch_media(chat, message_id).await? else {
             return Ok(None);
         };
 
-        let peer_ref = self.resolve_chat_peer(bare_id).await?;
-
-        debug!(bare_id, message_id = id, "Fetching media bytes on demand");
+        debug!(message_id = id, "Fetching media bytes on demand");
         let client = self.current_client().await;
-        let Some(msg) = client
-            .get_messages_by_id(peer_ref, &[id])
-            .await?
-            .into_iter()
-            .flatten()
-            .next()
-        else {
-            return Ok(None);
-        };
-        let Some(media) = msg.media() else {
-            return Ok(None);
-        };
 
         let mut bytes = Vec::new();
         let mut download = client.iter_download(&media);
@@ -1629,6 +1640,28 @@ impl Messenger for TelegramMessenger {
             bytes.extend_from_slice(&chunk);
         }
         Ok((!bytes.is_empty()).then_some(bytes))
+    }
+
+    async fn download_media(
+        &self,
+        chat: &ChatId,
+        message_id: &MessageId,
+        dest: &Path,
+    ) -> Result<bool, BackendError> {
+        let Some((media, id)) = self.fetch_media(chat, message_id).await? else {
+            return Ok(false);
+        };
+
+        debug!(message_id = id, path = %dest.display(), "Downloading Telegram media to file");
+        let client = self.current_client().await;
+        let part = crate::file::download_part_path(dest);
+        if let Err(e) = client.download_media(&media, &part).await {
+            let _ = std::fs::remove_file(&part);
+            return Err(e.into());
+        }
+        crate::file::commit_download(&part, dest)
+            .map_err(|e| BackendError::Other(format!("Telegram: finalize download: {e}")))?;
+        Ok(true)
     }
 
     fn subscribe(&self) -> broadcast::Receiver<BackendEvent> {

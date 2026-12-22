@@ -951,6 +951,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn default_download_media_writes_the_fetched_bytes_atomically() {
+        let mock = MockMessenger::new("Telegram");
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("photo.png");
+
+        let wrote = mock
+            .download_media(&ALICE_ID, &MessageId::from("tg-5"), &dest)
+            .await
+            .unwrap();
+
+        assert!(wrote, "an image message yields a completed download");
+        assert_eq!(
+            std::fs::read(&dest).unwrap(),
+            mock.media_bytes(&ALICE_ID, &MessageId::from("tg-5"))
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        assert!(
+            !crate::file::download_part_path(&dest).exists(),
+            "the scratch file must be renamed away"
+        );
+    }
+
+    #[tokio::test]
+    async fn default_download_media_reports_missing_media_without_writing() {
+        let mock = MockMessenger::new("Telegram");
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("photo.png");
+
+        let wrote = mock
+            .download_media(&ALICE_ID, &MessageId::from("nope"), &dest)
+            .await
+            .unwrap();
+
+        assert!(!wrote, "no fetchable media must report Ok(false)");
+        assert!(!dest.exists(), "nothing may be written for a missing media");
+        assert!(!crate::file::download_part_path(&dest).exists());
+    }
+
+    #[tokio::test]
     async fn media_bytes_returns_none_for_non_image_or_unknown_message() {
         let mock = MockMessenger::new("Telegram");
         assert!(

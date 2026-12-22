@@ -63,6 +63,29 @@ pub(crate) fn write_owner_only(path: &Path, contents: &[u8]) -> io::Result<()> {
     repair_owner_only(path)
 }
 
+/// Scratch sibling for an in-progress download: `<dest>.part`.
+///
+/// Downloads write this file first and rename it into place with
+/// [`commit_download`] on success, so `dest` never holds partial bytes and an
+/// existing `dest` is always a complete download.
+pub(crate) fn download_part_path(dest: &Path) -> PathBuf {
+    let mut part = dest.as_os_str().to_os_string();
+    part.push(".part");
+    PathBuf::from(part)
+}
+
+/// Move a completed scratch download into `dest`. Removes the scratch file if
+/// the rename fails so a failed attempt cannot leave a stale `.part` behind.
+pub(crate) fn commit_download(part: &Path, dest: &Path) -> io::Result<()> {
+    if let Err(e) = std::fs::rename(part, dest) {
+        if let Err(err) = std::fs::remove_file(part) {
+            return Err(err);
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// Tighten `path` to owner-only, removing any group/world bits.
 ///
 /// Missing files are ignored: there is nothing to protect until the artifact
@@ -129,6 +152,44 @@ pub(crate) fn read_chats() -> Result<Vec<Chat>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_part_path_is_a_sibling_of_the_destination() {
+        let dest = Path::new("/tmp/downloads/report.pdf");
+        let part = download_part_path(dest);
+        assert_eq!(part, Path::new("/tmp/downloads/report.pdf.part"));
+        assert_eq!(part.parent(), dest.parent());
+    }
+
+    #[test]
+    fn commit_download_renames_the_scratch_file_into_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("report.pdf");
+        let part = download_part_path(&dest);
+        std::fs::write(&part, b"complete").unwrap();
+
+        commit_download(&part, &dest).unwrap();
+
+        assert!(!part.exists(), "the scratch file must be gone");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"complete");
+    }
+
+    #[test]
+    fn commit_download_removes_the_scratch_file_when_the_rename_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory occupying the destination path makes the rename fail,
+        // while the sibling scratch file can still be created.
+        let dest = dir.path().join("report.pdf");
+        std::fs::create_dir(&dest).unwrap();
+        let part = download_part_path(&dest);
+        std::fs::write(&part, b"partial").unwrap();
+
+        assert!(commit_download(&part, &dest).is_err());
+        assert!(
+            !part.exists(),
+            "a failed rename must clean up the scratch file"
+        );
+    }
 
     #[cfg(unix)]
     fn mode_of(path: &Path) -> u32 {

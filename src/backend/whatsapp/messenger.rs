@@ -220,6 +220,51 @@ impl WhatsAppMessenger {
         Ok(())
     }
 
+    /// Build the `DownloadParams` that decrypt one message's media, or `None`
+    /// when no complete CDN reference is cached for it. A missing ref means
+    /// the message predates ref capture (no HistorySync has re-delivered it
+    /// yet), NOT a download problem.
+    async fn download_params(
+        &self,
+        message_id: &MessageId,
+    ) -> Result<Option<DownloadParams>, BackendError> {
+        let media_ref = self
+            .state
+            .read()
+            .await
+            .media_refs
+            .get(&message_id.0)
+            .cloned();
+
+        let Some(media_ref) = media_ref else {
+            let history_sync_seen = self.state.read().await.sync_seen_at.is_some();
+            debug!(
+                message_id = %message_id.0,
+                history_sync_seen,
+                "no WA media ref cached for message"
+            );
+            return Ok(None);
+        };
+
+        // The reference records which media kind it came from so the right
+        // `MediaType` decrypts the stream (audio, image, video and documents
+        // use different keys).
+        let Some(media_type) = ref_media_type(&media_ref.kind) else {
+            return Ok(None);
+        };
+
+        let params = DownloadParams::encrypted(
+            media_ref.direct_path,
+            &media_ref.media_key,
+            &media_ref.file_sha256,
+            &media_ref.file_enc_sha256,
+            media_ref.file_length,
+            media_type,
+        )
+        .map_err(|e| BackendError::Other(format!("WhatsApp: invalid media reference: {e}")))?;
+        Ok(Some(params))
+    }
+
     /// Take the configured bot out of its dormant slot and hand it back to the
     /// caller that owns the run loop. Returns `None` once the bot has been
     /// claimed, which is what makes [`Messenger::start`] idempotent.
@@ -591,50 +636,9 @@ impl Messenger for WhatsAppMessenger {
             return Err(BackendError::Other("not a WhatsApp chat".into()));
         };
 
-        // The persisted CDN reference covers media from earlier sessions too;
-        // nothing here holds or caches the media bytes themselves. A missing
-        // ref means the message predates ref capture (no HistorySync has
-        // re-delivered it yet), NOT a download problem.
-        let media_ref = self
-            .state
-            .read()
-            .await
-            .media_refs
-            .get(&message_id.0)
-            .cloned();
-
-        let Some(r) = media_ref else {
-            // A missing ref means the message was received while sendrs was
-            // closed (or predates ref capture) and no HistorySync has
-            // re-delivered it yet — NOT a download problem. `history_sync_seen`
-            // records whether the full-history backfill has fired this session;
-            // it only does once the `require_full_sync` device prop is honoured.
-            let history_sync_seen = self.state.read().await.sync_seen_at.is_some();
-
-            debug!(
-                message_id = %message_id.0,
-                history_sync_seen,
-                "no WA media ref cached for message"
-            );
+        let Some(params) = self.download_params(message_id).await? else {
             return Ok(None);
         };
-
-        // The reference records which media kind it came from so the right
-        // `MediaType` decrypts the stream (audio, image and video use
-        // different keys).
-        let Some(media_type) = ref_media_type(&r.kind) else {
-            return Ok(None);
-        };
-
-        let params = DownloadParams::encrypted(
-            r.direct_path,
-            &r.media_key,
-            &r.file_sha256,
-            &r.file_enc_sha256,
-            r.file_length,
-            media_type,
-        )
-        .map_err(|e| BackendError::Other(format!("WhatsApp: invalid media reference: {e}")))?;
 
         debug!(message_id = ?message_id, "Fetching WA media bytes on demand");
         let client = self.current_client();
@@ -644,6 +648,37 @@ impl Messenger for WhatsAppMessenger {
             .map_err(BackendError::from)?;
 
         Ok((!bytes.is_empty()).then_some(bytes))
+    }
+
+    async fn download_media(
+        &self,
+        chat: &ChatId,
+        message_id: &MessageId,
+        dest: &Path,
+    ) -> Result<bool, BackendError> {
+        let ChatId::WhatsApp(_) = chat else {
+            return Err(BackendError::Other("not a WhatsApp chat".into()));
+        };
+
+        let Some(params) = self.download_params(message_id).await? else {
+            return Ok(false);
+        };
+
+        let part = crate::file::download_part_path(dest);
+        let file = std::fs::File::create(&part)
+            .map_err(|e| BackendError::Other(format!("WhatsApp: create download file: {e}")))?;
+        debug!(message_id = ?message_id, path = %dest.display(), "Downloading WA media to file");
+        let client = self.current_client();
+        if let Err(e) = client
+            .download_to_writer(&params, file, DownloadLimits::default())
+            .await
+        {
+            let _ = std::fs::remove_file(&part);
+            return Err(e.into());
+        }
+        crate::file::commit_download(&part, dest)
+            .map_err(|e| BackendError::Other(format!("WhatsApp: finalize download: {e}")))?;
+        Ok(true)
     }
 
     async fn send(

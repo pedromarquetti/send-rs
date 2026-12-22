@@ -7,7 +7,7 @@ pub mod whatsapp;
 
 pub use text::{Text, TextLink, TextSpan, TextStyle};
 
-use std::{fmt::Display, str::FromStr, sync};
+use std::{fmt::Display, path::Path, str::FromStr, sync};
 
 use anyhow::Result;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -531,6 +531,34 @@ pub trait Messenger: Send + Sync {
     ) -> Result<Option<Vec<u8>>, BackendError> {
         Ok(None)
     }
+    /// Download a message's media to `dest`, the final path (the caller
+    /// creates its parent). Returns `Ok(true)` when bytes were written and
+    /// `Ok(false)` when the message has no fetchable media — the same split as
+    /// [`Messenger::media_bytes`]. Implementations write to a scratch sibling
+    /// and rename on success, so an existing `dest` is always complete.
+    ///
+    /// The default buffers [`Messenger::media_bytes`] in memory; providers
+    /// override it to stream large files straight to disk.
+    async fn download_media(
+        &self,
+        chat: &ChatId,
+        message_id: &MessageId,
+        dest: &Path,
+    ) -> Result<bool, BackendError> {
+        let Some(bytes) = self.media_bytes(chat, message_id).await? else {
+            return Ok(false);
+        };
+        let part = crate::file::download_part_path(dest);
+        if let Err(e) = std::fs::write(&part, &bytes) {
+            if let Err(err) = std::fs::remove_file(&part) {
+                return Err(BackendError::Other(format!("remove file failed: {err}")));
+            };
+            return Err(BackendError::Other(format!("download write failed: {e}")));
+        }
+        crate::file::commit_download(&part, dest)
+            .map_err(|e| BackendError::Other(format!("download finalize failed: {e}")))?;
+        Ok(true)
+    }
     /// Messenger provider >>> Client message handling
     fn subscribe(&self) -> broadcast::Receiver<BackendEvent>;
     /// Move the provider from `constructed/dormant` to `started`.
@@ -651,7 +679,8 @@ macro_rules! delegate_match {
 
 macro_rules! delegate {
     () => {};
-    (, async fn $name:ident(&self $(, $p:ident : $t:ty)*) -> $r:ty ; $($rest:tt)*) => {
+    (, $(#[$meta:meta])* async fn $name:ident(&self $(, $p:ident : $t:ty)*) -> $r:ty ; $($rest:tt)*) => {
+        $(#[$meta])*
         pub async fn $name(&self $(, $p: $t)*) -> $r {
             delegate_match!(self, $name, ($($p),*), async)
         }
@@ -699,6 +728,7 @@ impl MessengerKind {
         , async fn delete(&self, chat: &ChatId, id: &MessageId) -> Result<(), BackendError> ;
         , async fn edit(&self, chat: &ChatId, id: &MessageId, text: &Text) -> Result<(), BackendError> ;
         , async fn media_bytes(&self, chat: &ChatId, message_id: &MessageId) -> Result<Option<Vec<u8>>, BackendError> ;
+        , async fn download_media(&self, chat: &ChatId, message_id: &MessageId, dest: &Path) -> Result<bool, BackendError> ;
         , fn subscribe(&self) -> broadcast::Receiver<BackendEvent> ;
         , async fn start(&self) -> Result<(), BackendError> ;
         , async fn status(&self, chat: &ChatId) -> Result<Option<String>, BackendError> ;
